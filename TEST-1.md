@@ -313,123 +313,53 @@ flowchart LR
 
 #### Pause States and Failure Handling
 
-- **Request rejected:** If the pause request is invalid (for example, the runtime is not `Running` or is on a reserved plan), the API immediately returns an error and the runtime continues running with no snapshot or state change.
-- **Snapshot fails after acceptance:** Because the capture runs with `--leave-running`, the workload stays active on the GPU during capture and upload. If either step fails, any partial snapshot files are deleted and the runtime returns to `Running` on the same GPU so the user can try pausing again.
+A pause request that fails validation is rejected with an error in the response and changes
+nothing. Once accepted, the pause either completes or fails while the snapshot is taken.
+The capture runs with `--leave-running`, so the workload is never suspended: a failed pause
+removes any partial capture and returns the AIRuntime to `Running` on the same GPU.
 
-##### State Diagram: Pause Failure
-
-States 1 to 6 are the pause itself. E1 to E4 are the four ways it can fail; each failure
-then passes through states 7 to 11, which revert the AIRuntime to `Running`, show the
-message, and email the user. Compute billing continues from state 1 until state 6; a failed
-pause never stops it, because the workload keeps running.
+##### State Machine
 
 ```mermaid
 stateDiagram-v2
     direction LR
-
-    state "1. Snapshot Requested" as S4
-    S4 : When - pause request accepted
-    S4 : SnapshotJob created for the pod, deadline 10 minutes
-    S4 : Status shown - Stopping
-
-    state "2. Capturing Filesystem" as S5
-    S5 : When - sr-agent claims the SnapshotJob
-    S5 : runsc fscheckpoint runs, workload keeps running
-    S5 : Status shown - Stopping
-
-    state "3. Verifying Capture" as S6
-    S6 : When - runsc fscheckpoint exits successfully
-    S6 : Status shown - Stopping
-
-    state "4. Uploading Snapshot" as S7
-    S7 : When - capture holds at least one file
-    S7 : Status shown - Stopping
-
-    state "5. Releasing GPU" as S8
-    S8 : When - upload complete, SnapshotJob Ready
-    S8 : Pod and GPU claim deleted, retried until done
-    S8 : Status shown - Stopping
-
-    state "6. Stopped" as S9
-    S9 : Snapshot record ready, compute billing stopped
-    S9 : Status shown - Stopped
-
-    state "E1. Failed - checkpoint_failed" as E1
-    E1 : When - runsc fscheckpoint exits with an error (state 2)
-    E1 : Message - Pause failed - the instance's files could not be saved.
-    E1 : The instance is still running and compute charges continue. Try pausing again.
-
-    state "E2. Failed - empty_capture" as E2
-    E2 : When - runsc fscheckpoint succeeds but the capture holds no file (state 3)
-    E2 : Message - Pause failed - the instance's files could not be saved.
-    E2 : The instance is still running and compute charges continue. Try pausing again.
-
-    state "E3. Failed - store_failed" as E3
-    E3 : When - upload to S3 fails after retries (state 4)
-    E3 : Message - Pause failed - the saved files could not be stored.
-    E3 : The instance is still running and compute charges continue. Try pausing again.
-
-    state "E4. Failed - timeout" as E4
-    E4 : When - SnapshotJob not Ready within 10 minutes, e.g. node or agent unresponsive (states 1, 2, 4)
-    E4 : Message - Pause failed - the pause did not complete in time.
-    E4 : The instance is still running and compute charges continue. Try pausing again.
-
-    state "7. Cleaning Up" as S10
-    S10 : SnapshotJob marked Failed with the reason
-    S10 : Partial capture removed, pod and GPU kept
-    S10 : Status shown - Stopping
-
-    state "8. Reverted to Running" as S11
-    S11 : Operator sets phase Running, condition PauseFailed
-    S11 : spec.stopped set back to false
-    S11 : Status shown - Stopping until the next sync
-
-    state "9. Failure Shown" as S12
-    S12 : When - next airuntime-service sync, within 15 s of the SnapshotJob failing
-    S12 : Snapshot record failed with the internal reason, kept until the AIRuntime is deleted
-    S12 : Audit entry written with the internal reason
-    S12 : Shown to user - API and console show status Running and reason = E1 to E4 message
-    S12 : Console shows a warning banner with the same message
-
-    state "10. Email Sent" as S13
-    S13 : When - immediately after state 9
-    S13 : Sent to user - email to organization owners, once per failed pause
-    S13 : Subject - GPU AI Instance Pause Failed
-    S13 : Body - name, region, and - could not be paused and is still running.
-    S13 : Compute charges continue until it is paused. Reason - E1 to E4 message
-    S13 : Status shown - Running with reason
-
-    state "11. Failure Message Cleared" as S14
-    S14 : When - 24 hours after the failure, or the next accepted pause, resume or delete
-    S14 : reason cleared, banner removed
-    S14 : Status shown - Running
-
-    [*] --> S4
-    S4 --> S5
-    S5 --> S6
-    S6 --> S7
-    S7 --> S8
-    S8 --> S9
-    S9 --> [*] : pause complete
-
-    S5 --> E1
-    S6 --> E2
-    S7 --> E3
-    S4 --> E4
-    S5 --> E4
-    S7 --> E4
-
-    E1 --> S10
-    E2 --> S10
-    E3 --> S10
-    E4 --> S10
-    S10 --> S11
-    S11 --> S12
-    S12 --> S13
-    S13 --> S14
-    S13 --> S4 : user retries, POST /stop accepted, reason cleared
-    S14 --> [*]
+    [*] --> Running
+    Running --> Stopping : POST /stop accepted (202)
+    Stopping --> Stopped : snapshot stored, pod and GPU released
+    Stopping --> Running : pause failed, reason set, email sent
+    Stopped --> Pending : POST /start (resume)
+    Pending --> Running : filesystem restored, pod Ready
 ```
+
+| Status | Meaning | Compute billing |
+|---|---|---|
+| `Running` | The AIRuntime is running. After a failed pause, `reason` holds the failure message. | Charged |
+| `Stopping` | The filesystem is being captured and uploaded. The workload keeps running. | Charged |
+| `Stopped` | The snapshot is stored; the pod and GPU are released. | Not charged; snapshot storage is charged |
+| `Pending` | Resume in progress: the filesystem is being restored on a new pod. | Not charged until `Running` |
+
+##### Pause Failure Messages
+
+Every failure is reported on the `SnapshotJob`, which has a 10-minute deadline. The user
+sees only the message in `reason`; the failure reason is kept for operators in
+`airuntime_snapshots.failure_reason`.
+
+| Failure reason | When it occurs | Message shown to the user |
+|---|---|---|
+| `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
+| `empty_capture` | `runsc fscheckpoint` succeeds but the capture holds no file. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
+| `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
+| `timeout` | The `SnapshotJob` is not `Ready` within 10 minutes, for example because the node or agent is unresponsive. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
+
+##### How the Failure Reaches the User
+
+`airuntime-service` picks up the failed `SnapshotJob` on its next sync, within 15 seconds.
+
+| Channel | What the user receives | Shown until |
+|---|---|---|
+| API and console | `status: Running` and the message in `reason`; the console shows it as a warning banner. | 24 hours after the failure, or the next accepted stop, start or delete request. |
+| Email | "GPU AI Instance Pause Failed" to the organization owners, once per failed pause, with the AIRuntime name, region and message. Sent through the existing `sendAIRuntimeFailureEmail`. | Not applicable. |
+| Audit log | A pause failed entry with the failure reason. | Audit retention period. |
 
 ##### Pause Failure Sequence
 
