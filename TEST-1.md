@@ -335,8 +335,7 @@ A pause can fail in two ways, and the user is told differently in each:
 
 The stop API validates the request before the AIRuntime or its CR is changed. A rejected
 request returns an error instead of `202 Accepted`, in the existing error body. No pause
-starts, `reason` is not set and no email is sent: the response is the only place the user
-sees the error.
+starts, and the response is the only place the user sees the error.
 
 ```json
 {
