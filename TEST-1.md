@@ -534,16 +534,6 @@ stateDiagram-v2
     Cleared --> [*]
 ```
 
-##### How the Failure Reaches the User
-
-`airuntime-service` picks up the failed `SnapshotJob` on its next sync, within 15 seconds.
-
-| Channel | What the user receives | Shown until |
-|---|---|---|
-| API and console | `status: Running` and the message in `reason`; the console shows it as a warning banner. | 24 hours after the failure, or the next accepted stop, start or delete request. |
-| Email | "GPU AI Instance Pause Failed" to the organization owners, once per failed pause, with the AIRuntime name, region and message. Sent through the existing `sendAIRuntimeFailureEmail`. | Not applicable. |
-| Audit log | A pause failed entry with the failure reason. | Audit retention period. |
-
 ##### Pause Failure Sequence
 
 ```mermaid
