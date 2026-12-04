@@ -328,7 +328,7 @@ A pause can fail in two ways, and the user is told differently in each:
 | Where the user sees the error | Only in the response to that request | In `reason` on `GET` and `List`, and in the console |
 | Error code shown to the user | Yes, in `code` | No; the code is stored in `airuntime_snapshots.failure_reason` |
 | Email | Not sent | Sent to the organization owners |
-| How long the error is shown | Only in that response | 24 hours, or until the next accepted stop, start or delete |
+| How long the error is shown | Only in that response | 1 hour from when the error is sent to the user |
 | AIRuntime after the error | Unchanged status, still running | `Running` on the same GPU; the partial capture is removed |
 
 ##### Validation Errors (Synchronous)
@@ -373,7 +373,7 @@ flowchart LR
     S4("<b>Stopping (upload)</b><br/>capture uploaded to S3")
     S5(["<b>Stopped</b><br/>snapshot stored<br/>pod and GPU released"])
     F("<b>Running (pause failed)</b><br/>SnapshotJob Failed<br/>partial capture removed<br/>pod and GPU kept")
-    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to organization owners<br/>message shown for 15 minutes")
+    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to organization owners<br/>message shown for 1 hour")
     C(["<b>Running (message cleared)</b><br/>reason is null again<br/>banner removed"])
 
     S0 -->|POST /stop| S1 -->|job claimed| S2 -->|capture done| S3 -->|files found| S4 -->|upload done| S5
@@ -382,7 +382,7 @@ flowchart LR
     S3 -->|empty_capture| F
     S4 -->|store_failed| F
     F -->|next sync, within 15 s| N
-    N -->|after 15 minutes, or on the next<br/>accepted stop, start or delete| C
+    N -->|after 1 hour| C
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
