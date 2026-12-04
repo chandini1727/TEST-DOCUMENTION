@@ -359,52 +359,36 @@ status (`Stopping` or `Running`), the step in brackets, and what the user sees i
 - **Message shown to the user:** "Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again."
 
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "16px"}}}%%
+%%{init: {"themeVariables": {"fontSize": "18px"}, "state": {"useMaxWidth": false}}}%%
 stateDiagram-v2
     direction LR
     state "Running" as Start
-    Start: The workload runs on its GPU
-    Start: The user sees status Running
+    Start: Workload runs on the GPU
+    Start: User sees Running
     state "Stopping (request accepted)" as Accepted
-    Accepted: airuntime-service validates POST /stop
-    Accepted: and sets spec.stopped on the AIRuntime CR
-    Accepted: The user receives 202 with status Stopping
-    state "Stopping (snapshot job created)" as Job
-    Job: airuntime-operator creates the SnapshotJob
-    Job: which waits for sr-agent on the node
-    Job: The user sees status Stopping
+    Accepted: 202 returned to the user
+    Accepted: SnapshotJob created
+    Accepted: User sees Stopping
     state "Stopping (capture)" as Capture
-    Capture: sr-agent runs runsc fscheckpoint
-    Capture: The workload keeps running on the GPU
-    Capture: The user sees status Stopping
-    state "Stopping (job failed)" as JobFailed
-    JobFailed: sr-agent marks the SnapshotJob Failed
-    JobFailed: with the error and removes the partial capture
-    JobFailed: The user still sees status Stopping
-    state "Running (pause failed)" as PauseFailed
-    PauseFailed: airuntime-operator sets the phase to Running
-    PauseFailed: The pod and GPU are kept
-    PauseFailed: Compute charges continue
+    Capture: sr-agent runs fscheckpoint
+    Capture: Workload keeps running
+    Capture: User sees Stopping
+    state "Running (pause failed)" as Failed
+    Failed: SnapshotJob Failed
+    Failed: Partial capture removed
+    Failed: Pod and GPU kept
     state "Running (user notified)" as Notified
-    Notified: airuntime-service records the error
-    Notified: and clears spec.stopped
-    Notified: The user sees the error message in reason
-    Notified: and a warning banner in the console
-    Notified: An email is sent to the organization owners
-    state "Running (message cleared)" as Cleared
-    Cleared: The message is removed after 24 hours
-    Cleared: or when a new request is accepted
-    Cleared: The user sees status Running, reason null
+    Notified: Error message in reason
+    Notified: Console warning banner
+    Notified: Email to org owners
+    Notified: Shown for 24 hours
 
     [*] --> Start
     Start --> Accepted: POST /stop
-    Accepted --> Job: SnapshotJob created
-    Job --> Capture: sr-agent claims the job
-    Capture --> JobFailed: fscheckpoint exits with an error
-    JobFailed --> PauseFailed: phase set to Running
-    PauseFailed --> Notified: next sync, within 15 seconds
-    Notified --> Cleared: after 24 hours or next request
-    Cleared --> [*]
+    Accepted --> Capture: job claimed
+    Capture --> Failed: checkpoint_failed
+    Failed --> Notified: sync within 15 s
+    Notified --> [*]
 ```
 
 ###### `empty_capture`
@@ -413,57 +397,40 @@ stateDiagram-v2
 - **Message shown to the user:** "Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again."
 
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "16px"}}}%%
+%%{init: {"themeVariables": {"fontSize": "18px"}, "state": {"useMaxWidth": false}}}%%
 stateDiagram-v2
     direction LR
     state "Running" as Start
-    Start: The workload runs on its GPU
-    Start: The user sees status Running
+    Start: Workload runs on the GPU
+    Start: User sees Running
     state "Stopping (request accepted)" as Accepted
-    Accepted: airuntime-service validates POST /stop
-    Accepted: and sets spec.stopped on the AIRuntime CR
-    Accepted: The user receives 202 with status Stopping
-    state "Stopping (snapshot job created)" as Job
-    Job: airuntime-operator creates the SnapshotJob
-    Job: which waits for sr-agent on the node
-    Job: The user sees status Stopping
+    Accepted: 202 returned to the user
+    Accepted: SnapshotJob created
+    Accepted: User sees Stopping
     state "Stopping (capture)" as Capture
-    Capture: sr-agent runs runsc fscheckpoint
-    Capture: The workload keeps running on the GPU
-    Capture: The user sees status Stopping
+    Capture: sr-agent runs fscheckpoint
+    Capture: Workload keeps running
+    Capture: User sees Stopping
     state "Stopping (verify)" as Verify
-    Verify: sr-agent checks that the capture
-    Verify: holds at least one file
-    Verify: The user sees status Stopping
-    state "Stopping (job failed)" as JobFailed
-    JobFailed: sr-agent marks the SnapshotJob Failed
-    JobFailed: with the error and removes the partial capture
-    JobFailed: The user still sees status Stopping
-    state "Running (pause failed)" as PauseFailed
-    PauseFailed: airuntime-operator sets the phase to Running
-    PauseFailed: The pod and GPU are kept
-    PauseFailed: Compute charges continue
+    Verify: Capture checked for files
+    Verify: User sees Stopping
+    state "Running (pause failed)" as Failed
+    Failed: SnapshotJob Failed
+    Failed: Partial capture removed
+    Failed: Pod and GPU kept
     state "Running (user notified)" as Notified
-    Notified: airuntime-service records the error
-    Notified: and clears spec.stopped
-    Notified: The user sees the error message in reason
-    Notified: and a warning banner in the console
-    Notified: An email is sent to the organization owners
-    state "Running (message cleared)" as Cleared
-    Cleared: The message is removed after 24 hours
-    Cleared: or when a new request is accepted
-    Cleared: The user sees status Running, reason null
+    Notified: Error message in reason
+    Notified: Console warning banner
+    Notified: Email to org owners
+    Notified: Shown for 24 hours
 
     [*] --> Start
     Start --> Accepted: POST /stop
-    Accepted --> Job: SnapshotJob created
-    Job --> Capture: sr-agent claims the job
-    Capture --> Verify: fscheckpoint completed
-    Verify --> JobFailed: capture holds no file
-    JobFailed --> PauseFailed: phase set to Running
-    PauseFailed --> Notified: next sync, within 15 seconds
-    Notified --> Cleared: after 24 hours or next request
-    Cleared --> [*]
+    Accepted --> Capture: job claimed
+    Capture --> Verify: capture done
+    Verify --> Failed: empty_capture
+    Failed --> Notified: sync within 15 s
+    Notified --> [*]
 ```
 
 ###### `store_failed`
@@ -472,111 +439,78 @@ stateDiagram-v2
 - **Message shown to the user:** "Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again."
 
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "16px"}}}%%
+%%{init: {"themeVariables": {"fontSize": "18px"}, "state": {"useMaxWidth": false}}}%%
 stateDiagram-v2
     direction LR
     state "Running" as Start
-    Start: The workload runs on its GPU
-    Start: The user sees status Running
+    Start: Workload runs on the GPU
+    Start: User sees Running
     state "Stopping (request accepted)" as Accepted
-    Accepted: airuntime-service validates POST /stop
-    Accepted: and sets spec.stopped on the AIRuntime CR
-    Accepted: The user receives 202 with status Stopping
-    state "Stopping (snapshot job created)" as Job
-    Job: airuntime-operator creates the SnapshotJob
-    Job: which waits for sr-agent on the node
-    Job: The user sees status Stopping
+    Accepted: 202 returned to the user
+    Accepted: SnapshotJob created
+    Accepted: User sees Stopping
     state "Stopping (capture)" as Capture
-    Capture: sr-agent runs runsc fscheckpoint
-    Capture: The workload keeps running on the GPU
-    Capture: The user sees status Stopping
+    Capture: sr-agent runs fscheckpoint
+    Capture: Workload keeps running
+    Capture: User sees Stopping
     state "Stopping (verify)" as Verify
-    Verify: sr-agent checks that the capture
-    Verify: holds at least one file
-    Verify: The user sees status Stopping
+    Verify: Capture checked for files
+    Verify: User sees Stopping
     state "Stopping (upload)" as Upload
-    Upload: sr-agent compresses the capture
-    Upload: and uploads it to S3, with retries
-    Upload: The user sees status Stopping
-    state "Stopping (job failed)" as JobFailed
-    JobFailed: sr-agent marks the SnapshotJob Failed
-    JobFailed: with the error and removes the partial capture
-    JobFailed: The user still sees status Stopping
-    state "Running (pause failed)" as PauseFailed
-    PauseFailed: airuntime-operator sets the phase to Running
-    PauseFailed: The pod and GPU are kept
-    PauseFailed: Compute charges continue
+    Upload: Capture uploaded to S3
+    Upload: with retries
+    Upload: User sees Stopping
+    state "Running (pause failed)" as Failed
+    Failed: SnapshotJob Failed
+    Failed: Partial capture removed
+    Failed: Pod and GPU kept
     state "Running (user notified)" as Notified
-    Notified: airuntime-service records the error
-    Notified: and clears spec.stopped
-    Notified: The user sees the error message in reason
-    Notified: and a warning banner in the console
-    Notified: An email is sent to the organization owners
-    state "Running (message cleared)" as Cleared
-    Cleared: The message is removed after 24 hours
-    Cleared: or when a new request is accepted
-    Cleared: The user sees status Running, reason null
+    Notified: Error message in reason
+    Notified: Console warning banner
+    Notified: Email to org owners
+    Notified: Shown for 24 hours
 
     [*] --> Start
     Start --> Accepted: POST /stop
-    Accepted --> Job: SnapshotJob created
-    Job --> Capture: sr-agent claims the job
-    Capture --> Verify: fscheckpoint completed
-    Verify --> Upload: capture holds files
-    Upload --> JobFailed: upload fails after retries
-    JobFailed --> PauseFailed: phase set to Running
-    PauseFailed --> Notified: next sync, within 15 seconds
-    Notified --> Cleared: after 24 hours or next request
-    Cleared --> [*]
+    Accepted --> Capture: job claimed
+    Capture --> Verify: capture done
+    Verify --> Upload: files found
+    Upload --> Failed: store_failed
+    Failed --> Notified: sync within 15 s
+    Notified --> [*]
 ```
 
 ###### `timeout`
 
-- **When it occurs:** The `SnapshotJob` is not `Ready` within 10 minutes of being created, for example because the node or `sr-agent` is unresponsive. The deadline covers every step, so the job can also time out during capture or upload.
+- **When it occurs:** The `SnapshotJob` is not `Ready` within 10 minutes of being created, for example because the node or `sr-agent` is unresponsive. The deadline covers every step, so the job can also time out during capture or upload; `airuntime-operator` then marks the job `Failed`.
 - **Message shown to the user:** "Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again."
 
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "16px"}}}%%
+%%{init: {"themeVariables": {"fontSize": "18px"}, "state": {"useMaxWidth": false}}}%%
 stateDiagram-v2
     direction LR
     state "Running" as Start
-    Start: The workload runs on its GPU
-    Start: The user sees status Running
+    Start: Workload runs on the GPU
+    Start: User sees Running
     state "Stopping (request accepted)" as Accepted
-    Accepted: airuntime-service validates POST /stop
-    Accepted: and sets spec.stopped on the AIRuntime CR
-    Accepted: The user receives 202 with status Stopping
-    state "Stopping (snapshot job created)" as Job
-    Job: airuntime-operator creates the SnapshotJob
-    Job: which waits for sr-agent on the node
-    Job: The user sees status Stopping
-    state "Stopping (job failed)" as JobFailed
-    JobFailed: airuntime-operator marks the SnapshotJob Failed
-    JobFailed: with timeout and removes any partial capture
-    JobFailed: The user still sees status Stopping
-    state "Running (pause failed)" as PauseFailed
-    PauseFailed: airuntime-operator sets the phase to Running
-    PauseFailed: The pod and GPU are kept
-    PauseFailed: Compute charges continue
+    Accepted: 202 returned to the user
+    Accepted: SnapshotJob created
+    Accepted: User sees Stopping
+    state "Running (pause failed)" as Failed
+    Failed: SnapshotJob Failed
+    Failed: Partial capture removed
+    Failed: Pod and GPU kept
     state "Running (user notified)" as Notified
-    Notified: airuntime-service records the error
-    Notified: and clears spec.stopped
-    Notified: The user sees the error message in reason
-    Notified: and a warning banner in the console
-    Notified: An email is sent to the organization owners
-    state "Running (message cleared)" as Cleared
-    Cleared: The message is removed after 24 hours
-    Cleared: or when a new request is accepted
-    Cleared: The user sees status Running, reason null
+    Notified: Error message in reason
+    Notified: Console warning banner
+    Notified: Email to org owners
+    Notified: Shown for 24 hours
 
     [*] --> Start
     Start --> Accepted: POST /stop
-    Accepted --> Job: SnapshotJob created
-    Job --> JobFailed: not Ready within 10 minutes
-    JobFailed --> PauseFailed: phase set to Running
-    PauseFailed --> Notified: next sync, within 15 seconds
-    Notified --> Cleared: after 24 hours or next request
-    Cleared --> [*]
+    Accepted --> Failed: timeout (10 min)
+    Failed --> Notified: sync within 15 s
+    Notified --> [*]
 ```
 
 ##### Pause Failure Sequence
