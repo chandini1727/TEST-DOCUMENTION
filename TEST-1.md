@@ -349,45 +349,34 @@ These are the existing stop errors; pause and resume adds none.
 | HTTP Status | Error Code | When it occurs | Message shown to the user |
 |---|---|---|---|
 | `400` | `invalid_status` | The AIRuntime is in a status that cannot be stopped, for example `Killed`, `Failed` or `Terminating`. | cannot stop a GPU Instance in status `<status>` |
-| `400` | `invalid_status` | The status changed between validation and the update, for example a concurrent stop or delete. | GPU Instance status changed, retry the request |
 | `400` | `invalid_request` | The AIRuntime is on a reserved plan. | GPU Instances on a reserved plan cannot be stopped |
 | `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
 | `500` | `internal_server_error` | The plan check, database update or CR patch fails. | failed to stop GPU Instance |
 
 ##### Pause Failures (Asynchronous)
 
-The diagram shows an accepted pause end to end, from the stop request until the result
-reaches the user. Each step can fail with one error. The capture runs with
-`--leave-running`, so the workload is never suspended: every error removes the partial
-capture, takes the AIRuntime back to `Running` on the same GPU and notifies the user. `Stopping`, `Stopped` and `Running` are the
-existing statuses; the text in brackets names the step.
+A pause can fail at four points after `POST /stop` is accepted. The capture runs with
+`--leave-running`, so the workload is never suspended and every failure returns the
+AIRuntime to `Running` on the same pod and GPU.
 
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 60, "rankSpacing": 60}}}%%
+%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
 flowchart LR
-    S0(["<b>Running</b><br/>workload on the GPU<br/>user sees Running"])
-    S1("<b>Stopping (request accepted)</b><br/>202 returned to the user<br/>SnapshotJob created")
-    S2("<b>Stopping (capture)</b><br/>sr-agent runs fscheckpoint<br/>workload keeps running")
-    S3("<b>Stopping (verify)</b><br/>capture checked for files")
-    S4("<b>Stopping (upload)</b><br/>capture uploaded to S3")
-    S5(["<b>Stopped</b><br/>snapshot stored<br/>pod and GPU released"])
-    F("<b>Running (pause failed)</b><br/>SnapshotJob Failed<br/>partial capture removed<br/>pod and GPU kept")
-    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to the user who paused<br/>message shown for 1 hour")
-    C(["<b>Running (message cleared)</b><br/>reason is null again<br/>banner removed"])
+    R0(["Running"]) -->|POST /stop| A["Stopping<br/>SnapshotJob created"]
+    A --> B["Filesystem capture"] --> C["Verify capture"] --> D["Upload to S3"] --> E["Snapshot ready"] --> G["Delete pod and GPU claim"] --> H(["Stopped"])
 
-    S0 -->|POST /stop| S1 -->|job claimed| S2 -->|capture done| S3 -->|files found| S4 -->|upload done| S5
-    S1 -->|timeout| F
-    S2 -->|checkpoint_failed| F
-    S3 -->|empty_capture| F
-    S4 -->|store_failed| F
-    F -->|next sync, within 15 s| N
-    N -->|after 1 hour| C
+    A -->|timeout, 10 minutes| F["Pause failed<br/>SnapshotJob Failed"]
+    B -->|checkpoint_failed| F
+    C -->|empty_capture| F
+    D -->|store_failed| F
+
+    F --> F1["Delete partial capture"] --> F2["Keep existing pod and GPU"] --> F3(["Running"]) --> F4["Set reason and<br/>email the user"] --> F5["Clear reason<br/>after 1 hour"]
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
-    class S5,C ok
-    class F,N fail
-    linkStyle 5,6,7,8 stroke:#c62828,color:#c62828
+    class H ok
+    class F,F1,F2,F3,F4,F5 fail
+    linkStyle 7,8,9,10 stroke:#c62828,color:#c62828
 ```
 
 | Error | When it occurs | Message shown to the user |
@@ -396,6 +385,15 @@ flowchart LR
 | `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `empty_capture` | `runsc fscheckpoint` completes, but the capture holds no file. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
+
+For all four failures:
+
+1. The `SnapshotJob` is marked `Failed` with the error code.
+2. The partial capture is deleted.
+3. The existing pod keeps running and the GPU stays allocated; compute is still charged.
+4. The AIRuntime status returns to `Running`.
+5. Within 15 seconds, the error message is set in `reason` and an email is sent to the user who requested the pause.
+6. The message is cleared from `reason` after 1 hour.
 
 The message is returned in the existing `reason` field of the AIRuntime response, so
 `GET` and `List` show it with no API change, and the console reads it from there:
@@ -598,8 +596,41 @@ flowchart LR
 
 #### Resume Fallback
 
-- If a snapshot is missing, mismatched, or fails to restore, resume creates a fresh `runsc` pod with the PVC attached, the same result as a `runc` start.
-- The fallback reason is recorded in the `AIRuntime` status and events, and the snapshot record's `failure_reason` is set to `resume_failed`.
+Resume never leaves the AIRuntime stuck on a snapshot that cannot be used. If the snapshot
+is missing, fails its sha256 check or cannot be restored, resume falls back to a fresh
+`runsc` pod with the existing persistent volume attached, the same result as a `runc` start.
+
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
+flowchart LR
+    S0(["Stopped"]) -->|POST /start| P["Pending<br/>GPU reserved"] --> D["Deploying"] --> D1["Download snapshot<br/>from S3"] --> D2["Verify sha256"] --> D3["Restore RootFS"] --> D4["Container ready"] --> R(["Running<br/>files restored"])
+
+    D1 -->|snapshot missing| FB["Resume fallback"]
+    D2 -->|checksum mismatch| FB
+    D3 -->|restore failed| FB
+
+    FB --> FB1["Create fresh runsc pod"] --> FB2["Attach existing PVC"] --> FB3["Set reason and<br/>email the user"] --> R2(["Running<br/>fresh environment"])
+
+    classDef ok fill:#e8f5e9,stroke:#2e7d32
+    classDef fail fill:#fdecea,stroke:#c62828
+    class R ok
+    class FB,FB1,FB2,FB3,R2 fail
+    linkStyle 7,8,9 stroke:#c62828,color:#c62828
+```
+
+| Failure | When it occurs | Message shown to the user |
+|---|---|---|
+| Snapshot missing | The snapshot is not found in S3. | Resumed without saved files: the instance's saved files could not be restored, so it started fresh with its persistent volume. Reinstall any packages or tools you need. |
+| Checksum mismatch | The downloaded snapshot does not match its recorded sha256. | Same message as above. |
+| Restore failed | The RootFS cannot be restored into the new pod. | Same message as above. |
+
+For all three failures:
+
+1. A fresh `runsc` pod is created on the reserved GPU and the existing persistent volume is attached.
+2. Data on the persistent volume is kept; packages, tools and settings installed in the RootFS are not.
+3. The AIRuntime reaches `Running`, and compute charges start.
+4. The snapshot record's `failure_reason` is set to `resume_failed`.
+5. The message is set in `reason`, an email is sent to the user who requested the resume, and the message is cleared after 1 hour.
 
 ---
 
