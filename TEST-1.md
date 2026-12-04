@@ -327,7 +327,7 @@ A pause can fail in two ways, and the user is told differently in each:
 | Response to `POST /stop` | `400`, `404` or `500` with `code` and `message` | `202` with `status: Stopping` |
 | Where the user sees the error | Only in the response to that request | In `reason` on `GET` and `List`, and in the console |
 | Error shown to the user | Error code and message, in the response | Error message, in `reason` |
-| Email | Not sent | Sent to the organization owners |
+| Email | Not sent | Sent to the user who requested the pause |
 | How long the error is shown | Only in that response | 1 hour from when the error is sent to the user |
 | AIRuntime after the error | Unchanged status, still running | `Running` on the same GPU; the partial capture is removed |
 
@@ -373,7 +373,7 @@ flowchart LR
     S4("<b>Stopping (upload)</b><br/>capture uploaded to S3")
     S5(["<b>Stopped</b><br/>snapshot stored<br/>pod and GPU released"])
     F("<b>Running (pause failed)</b><br/>SnapshotJob Failed<br/>partial capture removed<br/>pod and GPU kept")
-    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to organization owners<br/>message shown for 1 hour")
+    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to the user who paused<br/>message shown for 1 hour")
     C(["<b>Running (message cleared)</b><br/>reason is null again<br/>banner removed"])
 
     S0 -->|POST /stop| S1 -->|job claimed| S2 -->|capture done| S3 -->|files found| S4 -->|upload done| S5
@@ -461,7 +461,7 @@ flowchart LR
     CR -->|"12. status sync: Running"| AS
     AS -->|"13. patch spec.stopped = false"| CR
     AS -->|"14. mark snapshot record failed<br/>(failure_reason)"| DB
-    AS -->|"15. email organization owners<br/>(Pause Failed, reason)"| U
+    AS -->|"15. email the user who paused<br/>(Pause Failed, reason)"| U
 ```
 
 ---
@@ -836,6 +836,7 @@ every pause attempt; runtimes without pause and resume (`runc`) never create one
 CREATE TABLE airuntime_snapshots (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     airuntime_id UUID NOT NULL REFERENCES airuntimes(id) ON DELETE CASCADE,
+    requested_by UUID NOT NULL,           -- user who sent POST /stop
     name VARCHAR(255) NOT NULL,
     snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
@@ -855,17 +856,18 @@ Both changes go in one schema migration named by the service's current conventio
 
 - **Snapshot type:** records whether the snapshot is `filesystem` (used in v1) or a future full CPU/GPU memory snapshot, so resume restores it with the matching mode.
 - **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, and `sha256` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
+- **Requested by:** the user who sent `POST /stop`, taken from the request context when the record is created. If the pause fails, `airuntime-service` looks up this user's email through `tenant-service` and sends the failure email to them.
 - **Failure reason:** the error code of a failed pause is copied here from the `SnapshotJob`'s `status.failureReason` when `airuntime-service` syncs the failed job. The AIRuntime response carries only the error message in `reason`.
 
 **Example: how one snapshot record is filled** (values are illustrative)
 
-| Request / event | id | airuntime_id | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | created_at | updated_at |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `POST /stop` (pause) accepted | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
-| Pause succeeded | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `10:00:15` |
-| Pause failed (upload) | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
-| Resume failed | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:05:00` |
-| Resume succeeded | record deleted | | | | | | | | | | |
+| Request / event | id | airuntime_id | requested_by | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | created_at | updated_at |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `POST /stop` (pause) accepted | `9f1c...` | `a1b2...` | `5e7d...` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
+| Pause succeeded | `9f1c...` | `a1b2...` | `5e7d...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `10:00:15` |
+| Pause failed (upload) | `9f1c...` | `a1b2...` | `5e7d...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
+| Resume failed | `9f1c...` | `a1b2...` | `5e7d...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:05:00` |
+| Resume succeeded | record deleted | | | | | | | | | | | |
 
 A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
