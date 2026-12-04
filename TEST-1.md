@@ -349,23 +349,9 @@ stop errors; pause adds none.
 
 ##### Pause Error State Diagrams
 
-A pause that is accepted can fail with one of four errors. Each error has its own diagram
-below, from the stop request to the moment the user is notified. The diagrams share the
-states in this table; `Stopping` and `Running` are the existing statuses, and the text in
-brackets names the step.
-
-| State | What happens | Shown to the user |
-|---|---|---|
-| `Running` | The AIRuntime runs on its GPU. | `status: Running` |
-| `Stopping` (request accepted) | `POST /stop` is validated, the snapshot record is created, `spec.stopped` is set on the CR and `202` is returned. | `202` response with `status: Stopping` |
-| `Stopping` (snapshot job created) | `airuntime-operator` has created the `SnapshotJob`. | `status: Stopping` |
-| `Stopping` (capture) | `sr-agent` has claimed the job and runs `runsc fscheckpoint`. The workload keeps running. | `status: Stopping` |
-| `Stopping` (verify) | The capture is checked to hold at least one file. | `status: Stopping` |
-| `Stopping` (upload) | The capture is compressed and uploaded to S3, with retries. | `status: Stopping` |
-| `Stopping` (job failed) | `sr-agent` marks the `SnapshotJob` `Failed` with the error and removes the partial capture. | `status: Stopping` |
-| `Running` (pause failed) | `airuntime-operator` sees the failed job and sets the phase back to `Running`. The pod and GPU are kept. | `status: Running`; compute charges continue |
-| `Running` (user notified) | On its next sync, within 15 seconds, `airuntime-service` records the error in `airuntime_snapshots.failure_reason`, sets `reason`, clears `spec.stopped`, sends the email and writes the audit entry. | `reason` holds the error message, shown in the console as a warning banner; email "GPU AI Instance Pause Failed" to the organization owners |
-| `Running` (message cleared) | 24 hours have passed, or a new stop, start or delete request was accepted. | `status: Running`, `reason: null` |
+A pause that is accepted can fail with one of four errors. Each error has its own diagram,
+from the stop request until the error is shown to the user. Each state names the existing
+status (`Stopping` or `Running`), the step in brackets, and what the user sees in it.
 
 ###### `checkpoint_failed`
 
@@ -375,21 +361,38 @@ brackets names the step.
 ```mermaid
 stateDiagram-v2
     direction LR
+    state "Running" as Start
+    Start: Workload on the GPU
+    Start: User sees status Running
     state "Stopping (request accepted)" as Accepted
+    Accepted: 202 returned to the user
+    Accepted: User sees status Stopping
     state "Stopping (snapshot job created)" as Job
+    Job: SnapshotJob waits for sr-agent
+    Job: User sees status Stopping
     state "Stopping (capture)" as Capture
+    Capture: runsc fscheckpoint runs
+    Capture: Workload keeps running
     state "Stopping (job failed)" as JobFailed
+    JobFailed: SnapshotJob Failed with the error
+    JobFailed: Partial capture removed
     state "Running (pause failed)" as PauseFailed
+    PauseFailed: Pod and GPU kept
+    PauseFailed: Compute charges continue
     state "Running (user notified)" as Notified
+    Notified: reason holds the error message
+    Notified: Console shows a warning banner
+    Notified: Email sent to organization owners
     state "Running (message cleared)" as Cleared
+    Cleared: reason is null again
 
-    [*] --> Running
-    Running --> Accepted: POST /stop (202)
+    [*] --> Start
+    Start --> Accepted: POST /stop
     Accepted --> Job: SnapshotJob created
     Job --> Capture: agent claims the job
     Capture --> JobFailed: fscheckpoint exits with an error
     JobFailed --> PauseFailed: phase set to Running
-    PauseFailed --> Notified: sync within 15 s
+    PauseFailed --> Notified: next sync, within 15 s
     Notified --> Cleared: after 24 h or next request
     Cleared --> [*]
 ```
@@ -402,23 +405,41 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
     direction LR
+    state "Running" as Start
+    Start: Workload on the GPU
+    Start: User sees status Running
     state "Stopping (request accepted)" as Accepted
+    Accepted: 202 returned to the user
+    Accepted: User sees status Stopping
     state "Stopping (snapshot job created)" as Job
+    Job: SnapshotJob waits for sr-agent
+    Job: User sees status Stopping
     state "Stopping (capture)" as Capture
+    Capture: runsc fscheckpoint runs
+    Capture: Workload keeps running
     state "Stopping (verify)" as Verify
+    Verify: Capture checked for files
     state "Stopping (job failed)" as JobFailed
+    JobFailed: SnapshotJob Failed with the error
+    JobFailed: Partial capture removed
     state "Running (pause failed)" as PauseFailed
+    PauseFailed: Pod and GPU kept
+    PauseFailed: Compute charges continue
     state "Running (user notified)" as Notified
+    Notified: reason holds the error message
+    Notified: Console shows a warning banner
+    Notified: Email sent to organization owners
     state "Running (message cleared)" as Cleared
+    Cleared: reason is null again
 
-    [*] --> Running
-    Running --> Accepted: POST /stop (202)
+    [*] --> Start
+    Start --> Accepted: POST /stop
     Accepted --> Job: SnapshotJob created
     Job --> Capture: agent claims the job
     Capture --> Verify: fscheckpoint completed
     Verify --> JobFailed: capture holds no file
     JobFailed --> PauseFailed: phase set to Running
-    PauseFailed --> Notified: sync within 15 s
+    PauseFailed --> Notified: next sync, within 15 s
     Notified --> Cleared: after 24 h or next request
     Cleared --> [*]
 ```
@@ -431,50 +452,84 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
     direction LR
+    state "Running" as Start
+    Start: Workload on the GPU
+    Start: User sees status Running
     state "Stopping (request accepted)" as Accepted
+    Accepted: 202 returned to the user
+    Accepted: User sees status Stopping
     state "Stopping (snapshot job created)" as Job
+    Job: SnapshotJob waits for sr-agent
+    Job: User sees status Stopping
     state "Stopping (capture)" as Capture
+    Capture: runsc fscheckpoint runs
+    Capture: Workload keeps running
     state "Stopping (verify)" as Verify
+    Verify: Capture checked for files
     state "Stopping (upload)" as Upload
+    Upload: Capture uploaded to S3, with retries
     state "Stopping (job failed)" as JobFailed
+    JobFailed: SnapshotJob Failed with the error
+    JobFailed: Partial capture removed
     state "Running (pause failed)" as PauseFailed
+    PauseFailed: Pod and GPU kept
+    PauseFailed: Compute charges continue
     state "Running (user notified)" as Notified
+    Notified: reason holds the error message
+    Notified: Console shows a warning banner
+    Notified: Email sent to organization owners
     state "Running (message cleared)" as Cleared
+    Cleared: reason is null again
 
-    [*] --> Running
-    Running --> Accepted: POST /stop (202)
+    [*] --> Start
+    Start --> Accepted: POST /stop
     Accepted --> Job: SnapshotJob created
     Job --> Capture: agent claims the job
     Capture --> Verify: fscheckpoint completed
     Verify --> Upload: capture holds files
     Upload --> JobFailed: upload fails after retries
     JobFailed --> PauseFailed: phase set to Running
-    PauseFailed --> Notified: sync within 15 s
+    PauseFailed --> Notified: next sync, within 15 s
     Notified --> Cleared: after 24 h or next request
     Cleared --> [*]
 ```
 
 ###### `timeout`
 
-- **When it occurs:** The `SnapshotJob` is not `Ready` within 10 minutes of being created, for example because the node or `sr-agent` is unresponsive. The deadline covers every step, so the job can time out during capture or upload as well.
+- **When it occurs:** The `SnapshotJob` is not `Ready` within 10 minutes of being created, for example because the node or `sr-agent` is unresponsive. The deadline covers every step, so the job can also time out during capture or upload.
 - **Message shown to the user:** "Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again."
 
 ```mermaid
 stateDiagram-v2
     direction LR
+    state "Running" as Start
+    Start: Workload on the GPU
+    Start: User sees status Running
     state "Stopping (request accepted)" as Accepted
+    Accepted: 202 returned to the user
+    Accepted: User sees status Stopping
     state "Stopping (snapshot job created)" as Job
+    Job: SnapshotJob waits for sr-agent
+    Job: User sees status Stopping
     state "Stopping (job failed)" as JobFailed
+    JobFailed: SnapshotJob Failed with the error
+    JobFailed: Partial capture removed
     state "Running (pause failed)" as PauseFailed
+    PauseFailed: Pod and GPU kept
+    PauseFailed: Compute charges continue
     state "Running (user notified)" as Notified
+    Notified: reason holds the error message
+    Notified: Console shows a warning banner
+    Notified: Email sent to organization owners
     state "Running (message cleared)" as Cleared
+    Cleared: reason is null again
 
-    [*] --> Running
-    Running --> Accepted: POST /stop (202)
+    [*] --> Start
+    Start --> Accepted: POST /stop
     Accepted --> Job: SnapshotJob created
     Job --> JobFailed: not Ready within 10 minutes
     JobFailed --> PauseFailed: phase set to Running
-    PauseFailed --> Notified: sync within 15 s
+    PauseFailed --> Notified: next sync, within 15 s
     Notified --> Cleared: after 24 h or next request
     Cleared --> [*]
 ```
