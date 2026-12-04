@@ -349,23 +349,34 @@ stop errors; pause adds none.
 
 ##### State Machine
 
+The diagram shows the lifecycle of an AIRuntime created with pause and resume enabled.
+Steps 1 and 2 are the pause; 2a is a failed pause; steps 3 to 5 are the resume.
+
 ```mermaid
 stateDiagram-v2
     direction LR
-    [*] --> Running
-    Running --> Stopping : POST /stop accepted (202)
-    Stopping --> Stopped : snapshot stored, pod and GPU released
-    Stopping --> Running : pause failed, reason set, email sent
-    Stopped --> Pending : POST /start (resume)
-    Pending --> Running : filesystem restored, pod Ready
+    [*] --> Running : created with pauseResumeEnabled = true
+    Running --> Stopping : 1. POST /stop accepted (202)
+    Stopping --> Stopped : 2. snapshot stored, pod and GPU released
+    Stopping --> Running : 2a. pause failed, reason set, email sent
+    Stopped --> Pending : 3. POST /start accepted (202)
+    Pending --> Deploying : 4. restore pod scheduled on the reserved GPU
+    Deploying --> Running : 5. filesystem restored, pod Ready
+
+    note right of Stopping
+        The workload keeps running on the GPU.
+        A pause fails on checkpoint_failed, empty_capture,
+        store_failed or timeout (10 minutes).
+    end note
 ```
 
 | Status | Meaning | Compute billing |
 |---|---|---|
-| `Running` | The AIRuntime is running. After a failed pause, `reason` holds the failure message. | Charged |
+| `Running` | The AIRuntime is running. After a failed pause (2a), `reason` holds the failure message. | Charged |
 | `Stopping` | The filesystem is being captured and uploaded. The workload keeps running. | Charged |
 | `Stopped` | The snapshot is stored; the pod and GPU are released. | Not charged; snapshot storage is charged |
-| `Pending` | Resume in progress: the filesystem is being restored on a new pod. | Not charged until `Running` |
+| `Pending` | Resume accepted: a GPU is reserved and the restore pod is being created. | Not charged until `Running` |
+| `Deploying` | The filesystem is restored into the new pod and the persistent volume is attached. | Not charged until `Running` |
 
 ##### Pause Failure Messages
 
