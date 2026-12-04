@@ -364,7 +364,7 @@ flowchart LR
     S4("<b>Stopping (upload)</b><br/>capture uploaded to S3")
     S5(["<b>Stopped</b><br/>snapshot stored<br/>pod and GPU released"])
     F("<b>Running (pause failed)</b><br/>SnapshotJob Failed<br/>partial capture removed<br/>pod and GPU kept")
-    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to organization owners<br/>message shown for 24 hours")
+    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to organization owners<br/>message shown for 15 minutes")
     C(["<b>Running (message cleared)</b><br/>reason is null again<br/>banner removed"])
 
     S0 -->|POST /stop| S1 -->|job claimed| S2 -->|capture done| S3 -->|files found| S4 -->|upload done| S5
@@ -373,7 +373,7 @@ flowchart LR
     S3 -->|empty_capture| F
     S4 -->|store_failed| F
     F -->|next sync, within 15 s| N
-    N -->|after 24 hours, or on the next<br/>accepted stop, start or delete| C
+    N -->|after 15 minutes, or on the next<br/>accepted stop, start or delete| C
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
