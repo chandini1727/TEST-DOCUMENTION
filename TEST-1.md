@@ -321,7 +321,7 @@ flowchart LR
 
 ```mermaid
 stateDiagram-v2
-    direction TB
+    direction LR
 
     state "1. Running" as S1
     S1 : Status shown - Running
@@ -375,93 +375,93 @@ stateDiagram-v2
     R3 --> S1 : no change made
     R4 --> S1 : no change made
     R5 --> S1 : no change made
-    S3 --> [*] : continues at state 4
+    S3 --> [*] : continues in the pause execution diagram
 ```
 
 ##### State Diagram: Pause Execution and Failure Notification
 
-States 4 to 9 are the pause itself. E1 to E4 are the four ways it can fail; each failure
-then passes through states 10 to 14, which revert the AIRuntime to `Running`, show the
-message, and email the user. Compute billing continues from state 4 until state 9; a failed
+States 1 to 6 are the pause itself. E1 to E4 are the four ways it can fail; each failure
+then passes through states 7 to 11, which revert the AIRuntime to `Running`, show the
+message, and email the user. Compute billing continues from state 1 until state 6; a failed
 pause never stops it, because the workload keeps running.
 
 ```mermaid
 stateDiagram-v2
-    direction TB
+    direction LR
 
-    state "4. Snapshot Requested" as S4
+    state "1. Snapshot Requested" as S4
     S4 : When - pause request accepted
     S4 : SnapshotJob created for the pod, deadline 10 minutes
     S4 : Status shown - Stopping
 
-    state "5. Capturing Filesystem" as S5
+    state "2. Capturing Filesystem" as S5
     S5 : When - sr-agent claims the SnapshotJob
     S5 : runsc fscheckpoint runs, workload keeps running
     S5 : Status shown - Stopping
 
-    state "6. Verifying Capture" as S6
+    state "3. Verifying Capture" as S6
     S6 : When - runsc fscheckpoint exits successfully
     S6 : Status shown - Stopping
 
-    state "7. Uploading Snapshot" as S7
+    state "4. Uploading Snapshot" as S7
     S7 : When - capture holds at least one file
     S7 : Status shown - Stopping
 
-    state "8. Releasing GPU" as S8
+    state "5. Releasing GPU" as S8
     S8 : When - upload complete, SnapshotJob Ready
     S8 : Pod and GPU claim deleted, retried until done
     S8 : Status shown - Stopping
 
-    state "9. Stopped" as S9
+    state "6. Stopped" as S9
     S9 : Snapshot record ready, compute billing stopped
     S9 : Status shown - Stopped
 
     state "E1. Failed - checkpoint_failed" as E1
-    E1 : When - runsc fscheckpoint exits with an error (state 5)
+    E1 : When - runsc fscheckpoint exits with an error (state 2)
     E1 : Message - Pause failed - the instance's files could not be saved.
     E1 : The instance is still running and compute charges continue. Try pausing again.
 
     state "E2. Failed - empty_capture" as E2
-    E2 : When - runsc fscheckpoint succeeds but the capture holds no file (state 6)
+    E2 : When - runsc fscheckpoint succeeds but the capture holds no file (state 3)
     E2 : Message - Pause failed - the instance's files could not be saved.
     E2 : The instance is still running and compute charges continue. Try pausing again.
 
     state "E3. Failed - store_failed" as E3
-    E3 : When - upload to S3 fails after retries (state 7)
+    E3 : When - upload to S3 fails after retries (state 4)
     E3 : Message - Pause failed - the saved files could not be stored.
     E3 : The instance is still running and compute charges continue. Try pausing again.
 
     state "E4. Failed - timeout" as E4
-    E4 : When - SnapshotJob not Ready within 10 minutes, e.g. node or agent unresponsive (states 4, 5, 7)
+    E4 : When - SnapshotJob not Ready within 10 minutes, e.g. node or agent unresponsive (states 1, 2, 4)
     E4 : Message - Pause failed - the pause did not complete in time.
     E4 : The instance is still running and compute charges continue. Try pausing again.
 
-    state "10. Cleaning Up" as S10
+    state "7. Cleaning Up" as S10
     S10 : SnapshotJob marked Failed with the reason
     S10 : Partial capture removed, pod and GPU kept
     S10 : Status shown - Stopping
 
-    state "11. Reverted to Running" as S11
+    state "8. Reverted to Running" as S11
     S11 : Operator sets phase Running, condition PauseFailed
     S11 : spec.stopped set back to false
     S11 : Status shown - Stopping until the next sync
 
-    state "12. Failure Shown" as S12
+    state "9. Failure Shown" as S12
     S12 : When - next airuntime-service sync, within 15 s of the SnapshotJob failing
     S12 : Snapshot record failed with the internal reason, kept until the AIRuntime is deleted
     S12 : Audit entry written with the internal reason
     S12 : Shown to user - API and console show status Running and reason = E1 to E4 message
     S12 : Console shows a warning banner with the same message
 
-    state "13. Email Sent" as S13
-    S13 : When - immediately after state 12
+    state "10. Email Sent" as S13
+    S13 : When - immediately after state 9
     S13 : Sent to user - email to organization owners, once per failed pause
     S13 : Subject - GPU AI Instance Pause Failed
     S13 : Body - name, region, and - could not be paused and is still running.
     S13 : Compute charges continue until it is paused. Reason - E1 to E4 message
     S13 : Status shown - Running with reason
 
-    state "14. Failure Message Cleared" as S14
+    state "11. Failure Message Cleared" as S14
     S14 : When - 24 hours after the failure, or the next accepted pause, resume or delete
     S14 : reason cleared, banner removed
     S14 : Status shown - Running
