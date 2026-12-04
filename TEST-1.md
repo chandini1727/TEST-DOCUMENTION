@@ -355,59 +355,29 @@ user. Each step can fail with one error, and every error takes the AIRuntime bac
 existing statuses; the text in brackets names the step.
 
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "18px"}, "state": {"useMaxWidth": false}}}%%
-stateDiagram-v2
-    direction LR
-    state "Running" as Start
-    Start: Workload runs on the GPU
-    Start: User sees Running
-    state "Stopping (request accepted)" as Accepted
-    Accepted: 202 returned to the user
-    Accepted: SnapshotJob created
-    Accepted: User sees Stopping
-    state "Stopping (capture)" as Capture
-    Capture: sr-agent runs fscheckpoint
-    Capture: Workload keeps running
-    Capture: User sees Stopping
-    state "Stopping (verify)" as Verify
-    Verify: Capture checked for files
-    Verify: User sees Stopping
-    state "Stopping (upload)" as Upload
-    Upload: Capture uploaded to S3
-    Upload: with retries
-    Upload: User sees Stopping
-    state "Stopped (paused)" as Stopped
-    Stopped: Snapshot stored
-    Stopped: Pod and GPU released
-    Stopped: User sees Stopped
-    state "Running (pause failed)" as Failed
-    Failed: SnapshotJob Failed
-    Failed: Partial capture removed
-    Failed: Pod and GPU kept
-    state "Running (user notified)" as Notified
-    Notified: Error message in reason
-    Notified: Console warning banner
-    Notified: Email to org owners
-    state "Running (message cleared)" as Cleared
-    Cleared: reason is null again
-    Cleared: User sees Running
+%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 60, "rankSpacing": 60}}}%%
+flowchart LR
+    S0(["<b>Running</b><br/>workload on the GPU<br/>user sees Running"])
+    S1("<b>Stopping (request accepted)</b><br/>202 returned to the user<br/>SnapshotJob created")
+    S2("<b>Stopping (capture)</b><br/>sr-agent runs fscheckpoint<br/>workload keeps running")
+    S3("<b>Stopping (verify)</b><br/>capture checked for files")
+    S4("<b>Stopping (upload)</b><br/>capture uploaded to S3")
+    S5(["<b>Stopped</b><br/>snapshot stored<br/>pod and GPU released"])
+    F("<b>Running (pause failed)</b><br/>SnapshotJob Failed<br/>partial capture removed<br/>pod and GPU kept")
+    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to organization owners<br/>shown for 24 hours")
 
-    [*] --> Start
-    Start --> Accepted: POST /stop
-    Accepted --> Capture: job claimed
-    Capture --> Verify: capture done
-    Verify --> Upload: files found
-    Upload --> Stopped: upload done
-    Stopped --> [*]
+    S0 -->|POST /stop| S1 -->|job claimed| S2 -->|capture done| S3 -->|files found| S4 -->|upload done| S5
+    S1 -->|timeout| F
+    S2 -->|checkpoint_failed| F
+    S3 -->|empty_capture| F
+    S4 -->|store_failed| F
+    F -->|next sync, within 15 s| N
 
-    Accepted --> Failed: timeout
-    Capture --> Failed: checkpoint_failed
-    Verify --> Failed: empty_capture
-    Upload --> Failed: store_failed
-
-    Failed --> Notified: sync within 15 s
-    Notified --> Cleared: after 24 h or next request
-    Cleared --> [*]
+    classDef ok fill:#e8f5e9,stroke:#2e7d32
+    classDef fail fill:#fdecea,stroke:#c62828
+    class S5 ok
+    class F,N fail
+    linkStyle 5,6,7,8 stroke:#c62828,color:#c62828
 ```
 
 | Error | When it occurs | Message shown to the user |
