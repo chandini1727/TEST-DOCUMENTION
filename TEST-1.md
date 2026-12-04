@@ -301,7 +301,7 @@ flowchart LR
         end
     end
 
-    U -->|"1. POST /stop (plain stop)"| AS
+    U -->|"1. POST /stop"| AS
     AS -->|"2. validate Running,<br/>phase Stopping<br/>(no snapshot record)"| DB
     AS -->|"3. patch spec.stopped = true<br/>(returns 202 Stopping)"| CR
     CR -->|"4. operator watches,<br/>sees spec.stopped"| AO
@@ -313,10 +313,39 @@ flowchart LR
 
 #### Pause States and Failure Handling
 
-A pause request that fails validation is rejected with an error in the response and changes
-nothing. Once accepted, the pause either completes or fails while the snapshot is taken.
-The capture runs with `--leave-running`, so the workload is never suspended: a failed pause
-removes any partial capture and returns the AIRuntime to `Running` on the same GPU.
+A pause can fail at two points:
+
+- **When the request is made.** The stop request is rejected before anything changes and
+  the error is returned in the response.
+- **After the request is accepted.** The snapshot fails while it is being taken. The
+  capture runs with `--leave-running`, so the workload is never suspended: a failed pause
+  removes any partial capture and returns the AIRuntime to `Running` on the same GPU.
+
+##### Pause Request Errors
+
+The stop API validates the request synchronously, before the AIRuntime or its CR is
+changed. A rejected request returns an error response instead of `202 Accepted`, with
+the existing error body:
+
+```json
+{
+  "code": "invalid_status",
+  "message": "cannot stop a GPU Instance in status Pending"
+}
+```
+
+The console shows `message` to the user as an error notification on the stop action, and
+the AIRuntime keeps its current status. The error is not stored: it is shown only in the
+response to that request, `reason` is not set and no email is sent. These are the existing
+stop errors; pause adds none.
+
+| HTTP Status | Error Code | When it occurs | Message shown to the user |
+|---|---|---|---|
+| `400` | `invalid_status` | The AIRuntime is not `Running`, for example it is already `Stopping` or `Stopped`. | cannot stop a GPU Instance in status `<status>` |
+| `400` | `invalid_status` | The status changed between validation and the update, for example a concurrent stop or delete. | GPU Instance status changed, retry the request |
+| `400` | `invalid_request` | The AIRuntime is on a reserved plan. | GPU Instances on a reserved plan cannot be stopped |
+| `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
+| `500` | `internal_server_error` | The plan check, database update or CR patch fails. | failed to stop GPU Instance |
 
 ##### State Machine
 
@@ -686,12 +715,13 @@ If the pause fails, the runtime stays on its GPU:
   "name": "my-vllm-runtime",
   "pauseResumeEnabled": true,
   "status": "Running",
-  "reason": "PauseFailed",
+  "reason": "Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again.",
   ...
 }
 ```
 
-Error responses are those of today's stop API.
+Error responses are those of today's stop API, listed in
+[Pause Request Errors](#pause-request-errors).
 
 ## 3. Resume AIRuntime (`/start`)
 
