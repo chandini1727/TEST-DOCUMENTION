@@ -1,463 +1,1040 @@
-# GPU Pause and Resume Under gVisor: Final PoC Report
+# RFC: AIRuntime GPU Pause and Resume
 
-| | |
-|---|---|
-| **Tickets** | `AIPLATFORM-3052`, `AIPLATFORM-3054` |
-| **Environment** | Dev |
-| **Runtime** | `runsc-root-self` |
+## Problem Statement
 
+When an AIRuntime is stopped, the GPU is released and compute billing ends, while the CephFS persistent volume remains intact. However, deleting the pod also removes everything installed in the container's writable RootFS, including packages, binaries, configuration files, and other runtime modifications. Any in-memory application state is also lost. As a result, users must reinstall software and reconfigure their environment when the AIRuntime restarts.
 
-## Summary
+Preserving the complete CPU and GPU memory state through a checkpoint is expensive, producing large **18–39 GB** archives that take significant time to capture, upload, store, and restore.
 
-AIRuntime GPU workloads require expensive GPU hardware, and keeping a GPU allocated to an idle workload results in unnecessary resource consumption and billing costs.
+To avoid this overhead, AIRuntime pause uses a **filesystem-only snapshot** (`runsc fscheckpoint`) to capture only the container's writable RootFS layer. This preserves installed software and filesystem changes across resume without retaining CPU or GPU memory state. The GPU can be released during the pause, and compute billing can stop.
 
-When a user stops interacting with a workload, the GPU remains allocated even though no computation is being performed. This creates a trade-off for users:
+Pause and resume is an option the user enables when creating the AIRuntime. When enabled, the AIRuntime runs under gVisor (`runsc`) and its installed environment is preserved across pause and resume. When not enabled, it runs under `runc` as today, and only the persistent volume is preserved across stop and start.
 
-1. **Keep the AIRuntime running:** The GPU remains allocated, resulting in continued GPU resource consumption and billing costs, even when the workload is idle.
-2. **Stop the AIRuntime:** The GPU is released and compute billing stops while files in persistent storage (PVC) are preserved. However, terminating the pod discards running processes and in-memory state, including active training progress, models loaded in GPU VRAM, and warmed-up caches. Resuming the workload requires a cold restart, resulting in additional startup time and resource initialization.
+## Goals
 
-### GPU Pause and Resume Solution
+- **Opt in to pause and resume when the AIRuntime is created:** The user decides up front
+  whether their environment should survive a pause, with packages, tools and settings
+  ready to use on resume, or whether the existing stop and start, keeping only the persistent volume, is
+  enough. In both cases memory is not preserved: running programs, CPU and GPU memory,
+  and loaded models start fresh on resume.
+- Reuse the existing stop and start APIs for pause and resume; no new endpoints.
+- Keep stop and start behaviour unchanged for AIRuntimes without pause and resume.
+- Release the GPU and stop compute billing while paused.
+- Support all GPU templates with a single pause and resume flow.
+- **Resume fallback:** If snapshot restoration is not possible, start a fresh pod with the PVC attached to retain the user's persistent data.
 
-GPU Pause and Resume solves this problem by preserving the workload's CPU memory and GPU memory through checkpointing using `runsc checkpoint` and `cuda-checkpoint`.
+## Future Goals
 
-`runsc checkpoint` captures the workload's process state and CPU memory, while `cuda-checkpoint` captures the GPU memory and CUDA execution state. Both snapshots are stored on the node's local disk.
+- Support full CPU and GPU memory snapshot and restore for `aimodel` workloads using `LMCache` and vLLM `/sleep?level=2`.
 
-Once the snapshots are successfully created, the pod is terminated and its GPU resources are released, allowing the same GPU to be allocated to other workloads instead of remaining idle.
+## Non-Goals
 
-When the user resumes the workload, the saved snapshots are restored, allowing it to continue from its previous execution state without requiring a cold start.
+- **Workload Cloning:** Creating a clone of a running workload while keeping the original
+  workload running is not supported.
+- **Snapshot Versioning:** Only one snapshot is maintained per runtime. The snapshot is
+  deleted after a successful restore. Multiple snapshots and rollback are not supported.
 
-This approach reduces unnecessary GPU resource consumption and billing costs while preserving the workload's execution state.
+## Design
 
-### Workloads Evaluated
+### Overview
 
-This report evaluates GPU Pause and Resume functionality across three real AIRuntime workloads:
+AIRuntime pause and resume uses the existing snapshot reconciler (`snapshotType: filesystem`)
+and Checkpoint CSI driver. On **Pause**, the container's RootFS layer is captured and
+uploaded to S3 before the pod is deleted. On **Resume**, the Checkpoint CSI driver pulls
+that snapshot from S3 onto **any available node** with a matching GPU, so a paused
+runtime is not tied to the node it originally ran on.
 
-- **PyTorch LoRA Training** – Validates the preservation of model parameters, optimizer state, and training progress across pause and resume.
-- **Triton Inference Server** – Validates the restoration of the Triton server and its loaded models, ensuring inference requests can be served successfully after resume.
-- **vLLM** – Validates the preservation of loaded LLMs, GPU memory state, and inference capability across pause and resume.
+The architecture is structured around two components:
 
-Two approaches to handling GPU workload state are evaluated:
+- **SnapshotJob CR and SnapshotJobReconciler (`sr-operator`):** The `SnapshotJob`
+  is a Kubernetes Custom Resource (`snapshotjobs.sandbox.neevcloud.com`), executed on the
+  GPU node by `sr-operator` (running as the `sr-agent` DaemonSet).
+  On pause, it runs `runsc fscheckpoint` on `/` without capturing CPU RAM
+  or GPU memory, verifies the capture is not empty, compresses it to `.tar.zst` and
+  uploads it to S3. If any step fails, the workload is left running untouched.
+- **Checkpoint CSI driver (`checkpoint.csi.neev.io`):** On resume, downloads the snapshot
+  from S3, verifies its sha256, and provides it on the node before the container starts.
 
-- **Memory + CUDA Checkpoint:**
-  When `runsc checkpoint` is run with `--cuda-checkpoint-path` against the pod, gVisor first invokes `cuda-checkpoint` to transfer GPU memory into CPU memory. Next, `runsc checkpoint` captures the snapshot containing the process state, CPU memory (which holds the GPU data), and open NVIDIA driver handles. During resume, the workload state is restored automatically, but it must be restored on the **same physical GPU**.
-
-- **Memory-Only Checkpoint:**
-  `cuda-checkpoint` is run directly on the active CUDA processes to transfer GPU memory into CPU memory and cleanly close all NVIDIA driver handles. Next, `runsc checkpoint` captures a snapshot of only the process state and CPU memory without GPU driver handles. During resume, the workload can be restored on **any compatible GPU** on the node, where the state is reloaded into the newly assigned GPU.
-
+`sandbox-sr-operator` is renamed to `sr-operator` (DaemonSet `sr-agent`), as it now serves
+both sandboxes and AIRuntimes. The `SnapshotJob` CRD is unchanged.
 
 ---
 
-## How the GPU State Is Preserved
+### Eligibility and Pre-requisites
 
-The state of a running GPU workload is maintained across two types of memory, and both must be captured to resume the workload from where it stopped:
+For a runtime to support pause and resume, it must meet the following requirements:
 
-- **CPU Memory (RAM):** Memory that holds the running application's processes, execution state, and application data.
-- **GPU Memory (VRAM):** Memory that holds model weights, optimizer state, KV cache, and other data used by the GPU during training and inference.
+1. **Opted in at create time:** `pauseResumeEnabled = true`.
+2. **gVisor Runtime Environment (`runsc`):** The AIRuntime must run under gVisor using the
+   `runsc` RuntimeClass, configured with `nvproxy` for NVIDIA GPU access and
+   `overlay2 = "root:self"` so that gVisor manages the container's root filesystem.
+   Because gVisor owns the root filesystem, it can capture and restore it with
+   `runsc fscheckpoint`. `runc` provides no equivalent capability, so AIRuntimes running
+   under `runc` continue with the existing stop and start behaviour.
+3. **Supported Billing Plans:** The existing stop rules apply to pause: only On-Demand
+   runtimes can be paused. GPU compute billing freezes to **$0.00** upon pause, and the GPU
+   is released to the shared pool.
 
-gVisor's `runsc checkpoint` captures CPU memory as part of the snapshot, but it does not directly capture GPU memory. NVIDIA's `cuda-checkpoint` utility addresses this limitation by suspending active CUDA operations and transferring GPU memory contents into CPU memory. This allows `runsc checkpoint` to include the GPU state in the snapshot. During restoration, the GPU memory contents are transferred back to VRAM.
+---
 
-GPU state is preserved using one of two approaches, described below:
+### Implementation Plan
 
-- **Memory + CUDA Checkpoint:** When `runsc checkpoint` is triggered with `--cuda-checkpoint-path`, gVisor automatically invokes `cuda-checkpoint` to transfer GPU memory into CPU memory, while saving the open NVIDIA driver handles into the snapshot. This restores automatically, but requires restoring on the **same physical GPU**.
-- **Memory-Only Checkpoint:** `cuda-checkpoint` is first executed on the active CUDA processes to transfer GPU memory into CPU memory and close all NVIDIA driver handles, after which `runsc checkpoint` is triggered to capture a memory-only snapshot. This decouples the workload from the hardware, allowing restoration on **any compatible GPU** on the node.
+#### Overview
 
-### Memory + CUDA Checkpoint
+On pause, the container's RootFS (installed packages, binaries and configuration) is
+saved to S3 with `runsc fscheckpoint`, the pod is deleted and the GPU is released. On
+resume, a new pod starts on any node with the same GPU model, the RootFS is restored on
+top of the same image, and the same CephFS PVC is attached again. Only running processes
+and memory start fresh.
 
-In this method, when `runsc checkpoint` is triggered with `--cuda-checkpoint-path`, gVisor invokes `cuda-checkpoint` to transfer GPU memory into CPU memory and captures the snapshot on the GPU node.
+The changes described in this section apply only to AIRuntimes created with pause and
+resume enabled. AIRuntimes running under `runc` are unaffected and retain the existing stop
+and start behaviour.
 
-**Pause:**
+The CephFS PVC (`NEEV_WORKSPACE_DIR`) holds the user's files and every template's model
+and package caches. It is kept across pause and never copied into the snapshot, so the
+snapshot stays small.
 
-1. `runsc checkpoint` invokes `cuda-checkpoint`, which suspends active CUDA operations and transfers GPU memory into the process's CPU memory while keeping NVIDIA driver handles open.
-2. `runsc checkpoint` captures the running processes, their CPU memory (which now contains the GPU data), and the open NVIDIA driver handles into a single snapshot.
-3. The source pod is deleted, and its GPU is released.
+Because models stay on CephFS, nothing is downloaded again on resume, but the model files
+must be read back from CephFS when the model is loaded. Frameworks read these files one
+after another over a single stream at about 55.5 MB/s, so a resumed runtime can take
+longer to load its model than a cold start that downloads it. To fix this, a small background
+program runs inside the runtime. When the user starts loading a
+model, it reads the model's files in parallel across multiple streams instead of one by one,
+increasing read throughput (**104.4–125.7 MB/s**). The files are then already in
+memory when the framework needs them, and the model loads faster than in a cold start. If the
+user does not load a model, the program stays idle and uses no memory.
 
-**Resume:** gVisor restores the processes and reopens the saved NVIDIA driver handles, and `cuda-checkpoint` transfers the data back into GPU memory. The workload continues execution automatically without reloading the model.
+#### Part 1: Filesystem Capture (`runsc fscheckpoint`)
 
-**Limitation:** The saved NVIDIA driver handles refer to the physical GPU on which the snapshot was taken. The snapshot can therefore be restored only on that same physical GPU. On any other GPU, the restore fails during gVisor `nvproxy` device identity initialization with:
-`failed to get nvproxy device IDs: NV0000_CTRL_CMD_GPU_GET_ID_INFO for minor=0 gpuId=0x100 failed: status=0x1f`
-
-Checkpoint command, run on the GPU node:
+`sr-operator` captures the container's RootFS with `runsc fscheckpoint`:
 
 ```bash
-/usr/local/bin/runsc-20260905 --root /run/containerd/runsc/k8s.io checkpoint \
-  --image-path=${CKPT_DIR} \
-  --cuda-checkpoint-path=/opt/cuda-checkpoint/cuda-checkpoint \
-  --exclude-committed-zero-pages \
+runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
+  --image-path=/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint \
+  --path / \
+  --direct \
   --leave-running \
-  ${FULL_CONTAINER_ID}
+  <container-id>
 ```
 
-### Memory-Only Checkpoint
+| Flag | Why |
+|---|---|
+| `--path /` | Captures the RootFS writable layer: packages, binaries, configuration. |
+| `--direct` | Writes `multitar.img` with `O_DIRECT` when the scratch filesystem supports it, so the capture does not fill the container's page cache while the workload runs. |
+| `--leave-running` | The workload keeps running on the GPU during the capture. If anything fails, the runtime is untouched. |
 
-In this method, `cuda-checkpoint` is first run on the active CUDA processes to transfer GPU memory into CPU memory and cleanly close all driver connections. This frees the physical GPU hardware. Next, a standard `runsc checkpoint` takes a snapshot of only the process and CPU memory.
+#### Part 2: Model Prefetch
 
-**Pause:**
+**Problem.** After a resume, the model files are already on the PVC, so the model does not
+have to be downloaded again. However, a large model is split into several shard files,
+and frameworks read them one at a time over a single CephFS connection. This reads at only
+**55.5 MB/s**, so loading a model from the PVC can take longer than a cold start that
+downloads it from the internet.
 
-1. `cuda-checkpoint --action lock` stops new CUDA calls and lets running GPU work finish.
-2. `cuda-checkpoint --action checkpoint` moves GPU memory into CPU memory and closes all NVIDIA driver handles, releasing the physical GPU.
-3. `runsc checkpoint --exclude-committed-zero-pages` saves the process and CPU memory into a snapshot, skipping memory pages that hold only zeros (see recommendation 6 in section 4.2).
-4. The pod is deleted to release the cluster resources.
+**Measured improvement.** Reading the shards at the same time across parallel
+streams raised the read speed from **55.5 MB/s** to **104.4–125.7 MB/s**. With the
+shards read this way before loading, resume became faster than a cold start.
 
-**Resume:** The restore pod can be assigned any free compatible physical GPU. After gVisor restores the processes into CPU memory, `cuda-checkpoint --action restore` transfers the data into the newly assigned GPU, and `cuda-checkpoint --action unlock` allows execution to continue without reloading the model.
+**Implementation.** `airuntime-operator` adds a new volume to every runtime pod that has a
+PVC and keeps a small background program in that volume. The program starts with the
+container. It is independent of the container runtime, so AIRuntimes running under both
+`runsc` and `runc` benefit from faster model loading.
 
-Commands executed for each active CUDA process:
+This program watches the processes running in the container: every 2 seconds it looks at
+which files each process has opened. On resume, when the user tries to load a model stored
+on the PVC, the framework opens the model's first file, and the program sees it. It then
+finds the other files of the same model and reads all of them from the PVC into RAM across
+parallel streams, so the framework finds them already in RAM and the model loads
+faster. Until a model is loaded, the program reads nothing. It does not load all the
+cached files into RAM at resume, because that would waste RAM if the user does not load a
+model.
 
-```bash
-# Before the snapshot
-cuda-checkpoint --action lock --pid ${CUDA_PID}
-cuda-checkpoint --action checkpoint --pid ${CUDA_PID}
+Step by step:
 
-# After the restore
-cuda-checkpoint --action restore --pid ${RESTORE_PID}
-cuda-checkpoint --action unlock --pid ${RESTORE_PID}
-```
-t, the workload can be restored on **any compatible GPU** on the node.
-
+1. **Idle watcher.** The program runs in the background in every AIRuntime pod
+   that has a PVC (`NEEV_WORKSPACE_DIR`). Every 2 s it checks the running processes in the
+   container. While no model is loaded it reads nothing from storage and uses no memory for
+   cache.
+2. **Load detection.** When a process starts reading a model file stored on the PVC, the
+   watcher notices it and finds all the other files that belong to the same model.
+3. **Parallel stream read.** It reads the model's files from the PVC into RAM across
+   **multiple parallel streams**, so the framework finds them already in memory.
+4. **50% memory guard.** Before reading, the model's total size is checked against the
+   pod's memory limit. A model larger than **50%** of the limit is skipped, to keep RAM
+   headroom and avoid OOM kills.
 ---
 
-## 1. Real Workloads With Memory + CUDA (Method 1)
+### Pause Flow
 
-### 1.1 PyTorch Training
+Pause is triggered through the existing stop API (`POST .../airuntimes/{id}/stop`). A stop request
+is handled according to whether pause and resume was enabled when the AIRuntime was created:
 
-This test validates pause and resume on a real-world training workload. `Qwen2.5-7B-Instruct` was fine-tuned using LoRA on the public `tatsu-lab/alpaca` dataset, with mixed precision (`bfloat16`), gradient accumulation over 4 steps, and a DataLoader configured with 2 worker processes. The random seed was fixed at 42 to maintain consistent training conditions.
+- **Pause and resume disabled (`runc`):** The existing stop behaviour applies. The pod and
+  GPU claim are deleted, and the AIRuntime moves from `Stopping` to `Stopped`.
+- **Pause and resume enabled (`runsc`):** The AIRuntime is paused. Its filesystem is saved
+  to S3 before the pod is deleted, following the steps below.
 
-### **Pause and Resume Test Procedure**
+1. **User Request & Validation:**
+   The customer calls `/stop`. `airuntime-service` checks permissions and the existing stop
+   rules (on-demand plan, `Running` phase). Because `pauseResumeEnabled = true`, it creates
+   a snapshot record with status `pending` in the database, and transitions runtime phase to
+   `Stopping`.
+2. **Spec Patch via Kubernetes API Server:**
+   `airuntime-service` patches `spec.stopped = true` on the `AIRuntime` Custom Resource
+   (CR) in the **Kubernetes API Server**, returning `202 Stopping` to the user.
+3. **SnapshotJob Creation (`airuntime-operator`):**
+   `airuntime-operator` watches the `AIRuntime` CR. Upon detecting `spec.stopped = true`
+   on a CR with `spec.pauseResumeEnabled = true`, it creates the `SnapshotJob` CR in the
+   **Kubernetes API Server** instead of deleting the pod straight away:
+   ```yaml
+   apiVersion: sandbox.neevcloud.com/v1alpha1
+   kind: SnapshotJob
+   metadata:
+     name: <snapshot-job-name>
+     namespace: <org-project-namespace>
+   spec:
+     sandboxRef: <runtime-pod>
+     mode: snapshot
+     snapshotType: filesystem
+     sandboxID: <sandbox-id>
+   ```
+4. **Filesystem Capture (`runsc fscheckpoint`):**
+   `sr-operator` (`sr-agent`) watches the API server, claims the
+   `SnapshotJob` on its worker node, and captures `/` to the node's
+   scratch directory. It does not capture CPU RAM or GPU memory, and the workload keeps
+   running on the GPU during the capture:
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
+     --image-path=/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint \
+     --path / \
+     --direct \
+     --leave-running \
+     <container-id>
+   ```
+5. **Verify the Capture:**
+   `runsc fscheckpoint` can exit cleanly and capture nothing. The reconciler checks that
+   the archive holds at least one file, and otherwise fails the job with `empty_capture`.
+6. **Upload to S3 & SnapshotJob Ready:**
+   Compresses the capture with `zstd` to `.tar.zst` and uploads it to S3 bucket
+   `airuntime-snapshots`. Updates the `SnapshotJob` to `Ready`
+   with `storageURI`, size, and `sha256`.
+7. **Pod Deletion, Database Record & Teardown:**
+   - `airuntime-operator` sees `SnapshotJob` `Ready`, deletes the pod and GPU claim to
+     release the physical GPU, and updates the `AIRuntime` phase to `Stopped`. Compute
+     billing stops ($0.00).
+   - `airuntime-service` sees `Stopped` phase, saves the S3 URI, size, and sha256 into the
+     snapshot record in `airuntime_snapshots`, and sets its status to `ready`.
 
-1. Deployed PyTorch-based workloads on Worker-3 and Worker-4 to fine-tune the `Qwen2.5-7B-Instruct` model using LoRA and the Alpaca dataset, with the same training configuration and random seed (`42`).
+#### Pause Enabled (`pauseResumeEnabled = true`, `runsc`)
 
-2. Monitored both workloads until training reached Step 25, ensuring that the model weights, optimizer states, and GPU memory were actively being used during training.
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
+flowchart LR
+    U["Customer"]
 
-3. Initiated checkpointing using the gVisor runtime with CUDA checkpoint support enabled. Captured the running process state, CPU memory, and GPU state.
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
+    end
 
-4. Terminated the source workloads after successfully capturing the checkpoints, with GPU allocations retained for restoration.
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR<br/>(pauseResumeEnabled = true)"]
+            SJ["SnapshotJob CR<br/>(snapshotType: filesystem)"]
+        end
 
-5. Deployed new PyTorch workloads on the same worker nodes and configured them to restore from the respective checkpoint locations using restore annotations.
+        AO["airuntime-operator"]
 
-6. Tested checkpoint restoration on both the same physical GPU card and a different GPU card.
+        subgraph Node["GPU Node"]
+            direction TB
+            AG["sr-operator"]
+            C7["runsc fscheckpoint<br/>(RootFS to node disk,<br/>workload keeps running)"]
+            C8["verify capture is not empty"]
+            AG -->|"7"| C7
+            C7 -->|"8"| C8
+        end
+    end
 
-7. Verified that restoration succeeded on the same physical GPU card but failed on a different GPU card with `status=0x1f` during GPU initialization.
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-8. Monitored the restored workloads and verified that training resumed from Step 26 and continued through Step 50. Checked the training logs, including loss and learning-rate progression, to confirm continuity from the captured training state.
+    U -->|"1. POST /stop (pause request)"| AS
+    AS -->|"2. validate Running,<br/>create snapshot record,<br/>phase Stopping"| DB
+    AS -->|"3. patch spec.stopped = true<br/>(returns 202 Stopping)"| CR
+    CR -->|"4. operator watches,<br/>sees spec.stopped"| AO
+    AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
+    SJ -->|"6. agent watches,<br/>claims job for its node"| AG
+    C8 -->|"9. zstd + upload"| S3
+    AG -->|"10. update SnapshotJob Ready<br/>(URI, size, sha256)"| SJ
+    SJ -->|"11. operator sees Ready"| AO
+    AO -->|"12. delete pod + GPU claim,<br/>phase Stopped"| CR
+    CR -->|"13. status sync: Stopped"| AS
+    AS -->|"14. mark snapshot ready,<br/>stop compute billing"| DB
+```
 
-#### Measured Metrics Table
+#### Pause Disabled (`pauseResumeEnabled = false`, `runc`)
 
-| GPU Node | Cold Start Time to Step 1 | Checkpoint Duration | Frozen Time | Checkpoint Size | Restore Time to Healthy | Same Physical GPU | Different GPU Card | 
-|---|---|---|---|---|---|---|---|
-| **RTX 5090** (`worker-3`) | **36 s** (1.95s cache) | **18.0 s** | ~135 s | **21.0 GB** | **4 s** | ✅ | ❌ |
-| **RTX PRO 6000** (`worker-4`) | **40 s** | **26.30 s** | 31.91 s | **22.0 GB** | **5 s** | ✅ | ❌ |
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
+flowchart LR
+    U["Customer"]
 
-#### Loss Curve & Step Parity (RTX 5090 Worker-3)
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
+    end
 
-| Step | Uninterrupted Run: Loss / LR | Paused & Resumed Run: Loss / LR | Restored on a Different GPU Card: Loss / LR | Drift |
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            CR["AIRuntime CR<br/>(pauseResumeEnabled = false)"]
+        end
+
+        AO["airuntime-operator"]
+
+        subgraph Node["GPU Node"]
+            P["Source Pod (runc) + GPU Claim<br/>(deleted directly; PVC kept,<br/>RootFS discarded)"]
+        end
+    end
+
+    U -->|"1. POST /stop (plain stop)"| AS
+    AS -->|"2. validate Running,<br/>phase Stopping<br/>(no snapshot record)"| DB
+    AS -->|"3. patch spec.stopped = true<br/>(returns 202 Stopping)"| CR
+    CR -->|"4. operator watches,<br/>sees spec.stopped"| AO
+    AO -->|"5. delete pod + GPU claim<br/>(no SnapshotJob)"| P
+    AO -->|"6. update phase Stopped"| CR
+    CR -->|"7. status sync: Stopped"| AS
+    AS -->|"8. stop compute billing"| DB
+```
+
+#### Pause States and Failure Handling
+
+- **Request rejected:** If the pause request is invalid (for example, the runtime is not `Running` or is on a reserved plan), the API immediately returns an error and the runtime continues running with no snapshot or state change.
+- **Snapshot fails after acceptance:** Because the capture runs with `--leave-running`, the workload stays active on the GPU during capture and upload. If either step fails, any partial snapshot files are deleted and the runtime returns to `Running` on the same GPU so the user can try pausing again.
+
+##### State Diagram: Pause Request Validation
+
+```mermaid
+stateDiagram-v2
+    direction LR
+
+    state "Running" as Running
+    state "Validating Request" as Validating
+    state "Rejected - invalid_status (400)" as RInvalidStatus
+    state "Rejected - invalid_request (400)" as RInvalidRequest
+    state "Rejected - unauthorized (401)" as RUnauthorized
+    state "Rejected - not_found (404)" as RNotFound
+    state "Rejected - internal_server_error (500)" as RInternal
+    state "Accepted (202 Stopping)" as Accepted
+
+    [*] --> Running
+    Running --> Validating : POST /stop
+    Validating --> RUnauthorized : caller not authenticated or not authorized
+    Validating --> RNotFound : AIRuntime not in the project
+    Validating --> RInvalidStatus : AIRuntime is not Running
+    Validating --> RInvalidRequest : AIRuntime is on a reserved plan
+    Validating --> RInternal : snapshot record or CR could not be written
+    Validating --> Accepted : all checks pass, snapshot record pending
+
+    RUnauthorized --> Running : error returned in the response
+    RNotFound --> Running : error returned in the response
+    RInvalidStatus --> Running : error returned in the response
+    RInvalidRequest --> Running : error returned in the response
+    RInternal --> Running : error returned in the response
+
+    Accepted --> [*] : continues in the pause execution diagram
+```
+
+##### State Diagram: Pause Execution and Failure Notification
+
+This diagram starts once the request is accepted. Every stage up to and including
+`Failure Recorded` is shown to the user as `Stopping`; from `Failure Shown` onward the user
+sees `Running` with the failure message in `reason`. Each failure reason follows its own
+path, and the note beside it is the exact message the user sees.
+
+```mermaid
+stateDiagram-v2
+    direction TB
+
+    state "Stopping - Snapshot Requested" as Requested
+    state "Stopping - Capturing Filesystem" as Capturing
+    state "Stopping - Verifying Capture" as Verifying
+    state "Stopping - Uploading Snapshot" as Uploading
+    state "Stopping - Releasing GPU" as Releasing
+    state "Stopped" as Stopped
+
+    state "Failed - checkpoint_failed" as FCheckpoint
+    state "Failed - empty_capture" as FEmpty
+    state "Failed - store_failed" as FStore
+    state "Failed - timeout" as FTimeout
+
+    state "Stopping - Cleaning Up" as Cleanup
+    state "Stopping - Failure Recorded" as Recorded
+    state "Running - Failure Shown" as Shown
+    state "Running - Owners Notified" as Notified
+    state "Running" as Running
+
+    [*] --> Requested : 202 Stopping returned
+
+    Requested --> Capturing : sr-agent claims the SnapshotJob
+    Capturing --> Verifying : runsc fscheckpoint exits successfully
+    Verifying --> Uploading : capture holds at least one file
+    Uploading --> Releasing : upload complete, SnapshotJob Ready
+    Releasing --> Stopped : pod and GPU claim deleted
+    Stopped --> [*] : pause complete
+
+    Capturing --> FCheckpoint : runsc fscheckpoint exits with an error
+    Verifying --> FEmpty : capture holds no file
+    Uploading --> FStore : upload to S3 fails after retries
+    Requested --> FTimeout : 10 minute deadline passed
+    Capturing --> FTimeout : 10 minute deadline passed
+    Uploading --> FTimeout : 10 minute deadline passed
+
+    note right of FCheckpoint
+        Pause failed: the instance's files could not be saved.
+        The instance is still running and compute charges continue.
+        Try pausing again.
+    end note
+    note right of FEmpty
+        Pause failed: the instance's files could not be saved.
+        The instance is still running and compute charges continue.
+        Try pausing again.
+    end note
+    note right of FStore
+        Pause failed: the saved files could not be stored.
+        The instance is still running and compute charges continue.
+        Try pausing again.
+    end note
+    note right of FTimeout
+        Pause failed: the pause did not complete in time.
+        The instance is still running and compute charges continue.
+        Try pausing again.
+    end note
+
+    FCheckpoint --> Cleanup : SnapshotJob Failed (checkpoint_failed)
+    FEmpty --> Cleanup : SnapshotJob Failed (empty_capture)
+    FStore --> Cleanup : SnapshotJob Failed (store_failed)
+    FTimeout --> Cleanup : SnapshotJob Failed (timeout)
+
+    Cleanup --> Recorded : partial capture removed, pod and GPU kept
+    Recorded --> Shown : airuntime-service sync, within 15 s
+    Shown --> Notified : failure email sent to organization owners
+    Notified --> Running : 24 hours elapsed, reason cleared
+    Notified --> Requested : user retries, POST /stop accepted
+```
+
+##### Stage Details
+
+| Stage | Owner | Status shown to user | What happens | Next stage |
 |---|---|---|---|---|
-| 1 | 5.081822 / 4.000000e-05 |—| — | — |
-| 20 | 0.341268 / 1.500000e-04 | — | — | — |
-| 25 (pause) | 0.382945 / 1.173648e-04 | — | — | — |
-| 26 (resume) | 0.733229 / 1.104528e-04 | 0.733229 / 1.104528e-04 | 0.733229 / 1.104528e-04 | 0% |
-| 30 | 0.530674 / 8.263518e-05 | 0.530674 / 8.263518e-05 | 0.530674 / 8.263518e-05 | 0% |
-| 40 | 0.400001 / 2.339556e-05 | 0.400001 / 2.339556e-05 | 0.400001 / 2.339556e-05 | 0% |
-| **Final eval loss** | **0.507593** | **0.507593** | **0.507593** | **0%** |
+| Validating Request | `airuntime-service` | `Running` | Checks authorization, that the AIRuntime exists and is `Running`, and that it is on an on-demand plan. | Accepted, or Rejected with an error code. |
+| Rejected | `airuntime-service` | `Running` | The error code and message are returned in the `/stop` response. | Running. |
+| Accepted | `airuntime-service` | `Stopping` | Creates the snapshot record (`pending`), sets `Stopping`, patches `spec.stopped = true`, and returns `202 Stopping`. | Snapshot Requested. |
+| Snapshot Requested | `airuntime-operator` | `Stopping` | Creates the `SnapshotJob` for the AIRuntime's pod. | Capturing Filesystem, or `timeout`. |
+| Capturing Filesystem | `sr-agent` | `Stopping` | Runs `runsc fscheckpoint --leave-running`. The workload keeps running. | Verifying Capture, `checkpoint_failed` or `timeout`. |
+| Verifying Capture | `sr-agent` | `Stopping` | Checks that the capture holds at least one file. | Uploading Snapshot, or `empty_capture`. |
+| Uploading Snapshot | `sr-agent` | `Stopping` | Compresses the capture and uploads it to S3. | Releasing GPU, `store_failed` or `timeout`. |
+| Releasing GPU | `airuntime-operator` | `Stopping` | Deletes the pod and GPU claim. Retried until it succeeds, because the snapshot is already stored. | Stopped. |
+| Stopped | `airuntime-service` | `Stopped` | Marks the snapshot record `ready` and stops compute billing. | Pending, on a resume request. |
+| Failed (`<reason>`) | `sr-agent` | `Stopping` | Marks the `SnapshotJob` `Failed` with the failure reason. | Cleaning Up. |
+| Cleaning Up | `sr-agent` | `Stopping` | Removes the partial capture from the node and S3. The pod and GPU are not touched. | Failure Recorded. |
+| Failure Recorded | `airuntime-operator` | `Stopping` | Sets the AIRuntime phase back to `Running` with condition `PauseFailed` and the failure reason. | Failure Shown. |
+| Failure Shown | `airuntime-service` | `Running` | On its next sync (within 15 s): sets `status = Running` and `reason` to the user message, patches `spec.stopped = false`, marks the snapshot record `failed` with the failure reason, and writes the audit entry. | Owners Notified. |
+| Owners Notified | `airuntime-service` | `Running` | Sends the "GPU AI Instance Pause Failed" email to the organization owners, once per failed pause. | Running after 24 hours, or Snapshot Requested on retry. |
+| Running | `airuntime-operator` | `Running` | `reason` is cleared. The AIRuntime runs as before the pause request. | Validating Request, on the next `POST /stop`. |
 
-#### Loss Curve & Step Parity (RTX PRO 6000 Worker-4, Qwen2.5-14B on Real Alpaca Dataset)
+##### Failure Detection
 
-A head-to-head comparison between the **Uninterrupted Baseline Run** and the **Paused & Resumed Run**, both run on the same `worker-4` node using the **NVIDIA RTX PRO 6000 Blackwell Server Edition** with identical seeds (`seed=42`) and real Alpaca instruction data:
+Every failure after the pause request is accepted is detected on the `SnapshotJob`. The whole job has a
+deadline of **10 minutes** (configurable); a job still running at the deadline fails with
+`timeout`.
 
-| Step | Uninterrupted Baseline: Loss / LR | Paused & Resumed Run (W4): Loss / LR | Drift |
-|:---:|:---:|:---:|:---:|
-| **22**  | `0.443654` / `1.374607e-04` | - | - |
-| **25** (Pause point) | `0.855325` / `1.173648e-04` | - | - |
-| **26**(resume)  | `0.786564` / `1.104528e-04` | `0.786564` / `1.104528e-04` | 0% |
-| **30** | `0.405915` / `8.263518e-05` | `0.405915` / `8.263518e-05` | 0% |
-| **40** | `0.329670` / `2.339556e-05` | `0.329670` / `2.339556e-05` | 0% |
-| **50** (Final step) | `0.415116` / `0.000000e+00` | `0.415116` / `0.000000e+00` | 0% |
-
-![Training loss on worker-4: uninterrupted run vs. paused and resumed run](images/training_loss_curve_worker4.svg)
-
-#### **Multi-Cycle Pause/Resume VRAM Stability Results**
-| Workload / Model                         | GPU Hardware              | Initial Base VRAM | 1st Resume VRAM | 2nd Resume VRAM | 3rd Resume VRAM | 4th Resume VRAM | 5th Resume VRAM | Memory Growth / Leak    |
-| ---------------------------------------- | ------------------------- | ----------------- | --------------- | --------------- | --------------- | --------------- | --------------- | ----------------------- |
-| **PyTorch LoRA Training** (`Qwen2.5-7B`) | **RTX 5090** (`worker-3`) | **14.7 GB**   | **14.7 GB** | **14.7 GB** | **14.7 GB** | **14.7 GB** | **14.7 GB** | **+0.0 GB (0% Growth)** |
-
-
-
-Repeat pause and resume cycles on both workers showed no drift. GPU memory returned to the same values after every resume.
-
----
-
-### **1.2 Triton Inference Server**
-
-This test validates pause and resume functionality on Triton Inference Server using two models and execution backends on Worker-3 and Worker-4:
-
-- **Text Embedding Model:** `text_embedding`, served using the PyTorch (LibTorch) backend.
-- **Qwen2.5-7B-Instruct:** Served using the vLLM backend with the vLLM engine.
-
-#### **Steps Executed**
-
-1. Deployed Triton Inference Server workloads on Worker-3 and Worker-4, serving the `text_embedding` model through the PyTorch (LibTorch) backend and `Qwen2.5-7B-Instruct` through the vLLM backend. Waited until both models reported ready (HTTP 200).
-
-2. Recorded the pre-pause inference results for both models using fixed input requests and collected the Triton server metrics for comparison after restoration.
-
-3. Initiated checkpointing using the gVisor runtime with CUDA checkpoint support enabled. Captured the running process state, CPU memory, and GPU state.
-
-4. Terminated the source workloads after successfully capturing the checkpoints, with GPU allocations retained for restoration.
-
-5. Restored the Triton Inference Server workloads using the captured checkpoints, testing restoration on both the same physical GPU cards and different physical GPU cards through restore annotations.
-
-6. Sent the same inference requests to the restored servers and compared the outputs with the pre-pause results, as shown in the Verification Check table. Repeated the `text_embedding` pause and resume cycle five times to check for memory growth.
-
-7. Verified model readiness, inference availability, and server metrics after restoration to confirm that Triton Inference Server continued operating correctly.
-
-#### Measured Metrics Table
-
-| Model                     | GPU Node                      | Cold Start (to 200 OK)      | Checkpoint Duration  | Checkpoint Size | Restore Time  | Same Physical GPU | Different GPU Card |
-| ------------------------- | ----------------------------- | --------------------------- | -------------------- | --------------- | ------------------------ | ----------------- | ------------------ |
-| `text_embedding` (MiniLM) | **RTX 5090** (`worker-3`)     | **7 s**                 | **3.39 s**           | **508 MB**      | **3.6 s**               | ✅                 | ❌                  |
-| `text_embedding`          | **RTX PRO 6000** (`worker-4`) | **10.2 s**                  | **4.12 s (868 ms)**   | **508 MB**      | **4.7 s**              | ✅                 | ❌                  |
-| `Qwen2.5-7B` (vLLM)       | **RTX 5090** (`worker-3`)     | **131.46 s** | **71.27 s (1m 11s)** | **18.0 GB**     | **4.3 s**                | ✅                 | ❌                  |
-| `Qwen2.5-7B` (vLLM)       | **RTX PRO 6000** (`worker-4`) | **160.78 s**           | **18.0 s**           | **19.2 GB**     | **4.5 s**                | ✅                 | ❌                  |
-### **Multi-Cycle Checkpoint Stability Results (Triton LibTorch)**
-
-| Workload / Model                       | GPU Hardware              | Initial Base VRAM | 1st Ckpt VRAM | 2nd Ckpt VRAM | 3rd Ckpt VRAM | 4th Ckpt VRAM | 5th Ckpt VRAM | Memory Growth / Leak     |
-| -------------------------------------- | ------------------------- | ----------------- | ------------- | ------------- | ------------- | ------------- | ------------- | ------------------------ |
-| **Triton LibTorch** (`text_embedding`) | **RTX 5090** (`worker-3`) | **0.853 GB**       | **0.853 GB**   | **0.853 GB**   | **0.853 GB**   | **0.853 GB**   | **0.853 GB**   | **+0.0 GB (0% Growth)** |
-| **Triton vLLM** (`Qwen2.5-7B-Instruct`) | **RTX 5090** (`worker-3`) | **26.610 GB**    | **26.610 GB**  | **26.610 GB**  | **26.610 GB**  | **26.610 GB**  | **26.610 GB**  | **+0.0 GB (0% Growth)** |
-
-#### Verification Check
-
-| Check | `text_embedding` | Qwen2.5-7B, vLLM backend |
+| Failure reason | Stage | Detected when |
 |---|---|---|
-| Model reports `READY` and returns HTTP 200 after resume | ✅ | ✅ |
-| Same input after resume returns identical output as before pause | ✅ | ✅ |
-| Model weights not reloaded (GPU memory returns to pre-pause value) | ✅ | ✅ |
-| Server metrics continue from pre-pause values (not reset to 0) | ✅ | ✅ |
-| Request in flight during pause completes after resume | — | ✅ |
-| No drift across repeat pause and resume cycles (GPU and host memory unchanged) | ✅ | ✅ |
+| `checkpoint_failed` | Capturing Filesystem | `runsc fscheckpoint` exits with an error. |
+| `empty_capture` | Verifying Capture | `runsc fscheckpoint` exits successfully but the capture holds no file. |
+| `store_failed` | Uploading Snapshot | The upload to S3 fails after its retries. |
+| `timeout` | Any stage before Releasing GPU | The job has not reached `Ready` within 10 minutes, for example because the node or agent is unresponsive. |
 
-Triton's multi-process Python backend (the stub process) checkpoints and restores correctly. All three processes (`tritonserver`, the Python backend stub and `VLLM::EngineCore`) resumed without a restart.
+`airuntime-service` picks up the failure on its next reconcile, within **15 seconds** of the
+`SnapshotJob` moving to `Failed`.
 
----
+##### Errors Shown to the User
 
-### 1.3 vLLM
+**Request rejected.** Returned in the response to the pause request.
 
-This test validates pause and resume functionality for vLLM workloads running in the default multi-process mode. The test uses `Qwen2.5-7B-Instruct` on RTX 5090 (Worker-3) and RTX PRO 6000 Blackwell (Worker-4), along with `whisper-large-v3` and `Qwen2.5-14B-Instruct-AWQ`.
+| HTTP Status | Error Code | Returned when |
+|---|---|---|
+| `400` | `invalid_status` | The AIRuntime is not `Running`. |
+| `400` | `invalid_request` | The AIRuntime is on a reserved plan; only on-demand AIRuntimes can be paused. |
+| `401` | `unauthorized` | The caller is not authenticated or not authorized for the AIRuntime. |
+| `404` | `not_found` | The AIRuntime does not exist in the project. |
+| `500` | `internal_server_error` | The snapshot record or the CR could not be written. |
 
-#### Steps Executed
+**Pause failed.** Reported after the AIRuntime returns to `Running`. The user sees a
+message in `reason`; the internal failure reason is kept for operators in
+`airuntime_snapshots.failure_reason` and the `SnapshotJob` status.
 
-1. Deployed vLLM workloads for each model: `Qwen2.5-7B-Instruct` on Worker-3 and Worker-4, `whisper-large-v3` on Worker-3, and `Qwen2.5-14B-Instruct-AWQ` on Worker-4. Measured the cold-start time until the `/health` endpoint returned HTTP 200.
-2. Recorded the pre-pause state by sending inference requests to the language models and Whisper, and capturing their outputs and prefix-cache counters.
-3. Initiated checkpointing using the gVisor runtime with CUDA checkpoint support enabled. Captured the running process state, CPU memory, and GPU state.
-4. Terminated the source workloads after successful checkpoint capture, retaining their GPU allocations for restoration.
-5. Restored the vLLM workloads on the respective workers using the captured checkpoints, same container images, model configurations, startup arguments, and GPU allocations. Configured the checkpoint locations through restore annotations and measured the restore time until `/health` returned HTTP 200.
-6. Sent the same inference requests after restoration and verified that:
-   - The outputs matched the pre-pause results.
-   - Prefix-cache counters continued from their pre-pause values.
-   - The API server and `EngineCore` processes continued running without reloading the model.
+| Failure reason | Message shown in `reason` |
+|---|---|
+| `checkpoint_failed` | "Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again." |
+| `empty_capture` | "Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again." |
+| `store_failed` | "Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again." |
+| `timeout` | "Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again." |
 
-#### Measured Metrics Table
+##### How and How Long the Failure Is Shown
 
-| Model & Config | GPU Hardware | Cold Start (to 200 OK) | Checkpoint Duration | Checkpoint Size | Restore Time (to 200 OK) | Cold TTFT / Latency | Resume TTFT / Latency | Same GPU | Different GPU |
-| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Qwen2.5-7B (`util: 0.50`, 16.3 GB) | RTX 5090 (`worker-3`) | 29.1 s | 15.0 s | 19.0 GB | 3.55 s (3,551 ms) | 29.08 s | 3.45 s | ✅ | ❌ |
-| Qwen2.5-7B (`util: 0.90`, 28.8 GB) | RTX 5090 (`worker-3`) | 81.77 s | 17.42 s | 19.0 GB | 3.51 s  | 30.73 s| 119 ms | ✅ | ❌ |
-| Qwen2.5-7B (`util: 0.50`, 48.0 GB) | RTX PRO 6000 (`worker-4`) | 209.78 s | 18.0 s | 18.4 GB | 83.69 s | 25.96 s  | 978 ms | ✅ | ❌ |
-| Whisper large-v3 (`vllm-omni`) | RTX 5090 (`worker-3`) | 240.60 s | 6.34 s | 5.4 GB | 2.92 s | 84.02 s| _ | ✅ | ❌ |
-| Qwen2.5-14B-AWQ (`util: 0.90`, 86.4 GB) | RTX PRO 6000 (`worker-4`) | 236.0 s | ❌ Failed | 0 bytes | — | — | — | ❌ | ❌ |
-| Qwen2.5-14B-AWQ (`util: 0.38`, 36.5 GB) | RTX PRO 6000 (`worker-4`) | 34.0 s | 18.0 s | 26.0 GB | 8.5 s | 35.69 sec | 792 ms | ✅ | ❌ |
-
-❌ **Why Qwen2.5-14B-AWQ at `0.90` failed:** At this setting, vLLM reserves 86.4 GB of GPU memory, which must be copied into CPU memory during checkpointing. Along with the memory already used by the process, the total requirement exceeds 105 GB of RAM. However, Worker-4 has only 91.1 GB of allocatable RAM. As a result, the checkpoint operation ran out of memory, and no snapshot was created (0 bytes).
-
-At `0.38`, vLLM reserves 36.5 GB of GPU memory, allowing the checkpoint and restore operations to complete successfully.
-
-#### Verification Check
-
-| Check | Qwen2.5-7B (Worker-3 / Worker-4) | Whisper large-v3 | Qwen2.5-14B-AWQ (0.38) |
+| Channel | Delivered | Content | Visible until |
 |---|---|---|---|
-| Same request after resume returns identical tokens or transcript as before pause | ✅ | ✅ | ✅ |
-| Prefix-cache hit counters continue from pre-pause values (not reset to 0) | ✅ | — | ✅ |
-| Model weights not reloaded (no disk reads, processes keep their uptime, GPU memory returns to pre-pause value) | ✅ | ✅ | ✅ |
-| Request in flight during pause completes after resume | ✅ | ✅ | ✅ |
-| No drift across repeat pause and resume cycles (GPU and host memory unchanged) | ✅ | ✅ | — |
+| API (`GET .../airuntimes/{id}`, list) | Within 15 s of the failure | `status: Running`, `reason`: the message above | 24 hours after the failure, or the next accepted pause, resume or delete request, whichever is first |
+| Console | Same as the API | Warning banner on the AIRuntime with the message | Same as the API |
+| Email to organization owners | Once per failed pause, within 15 s of the failure | Subject "GPU AI Instance Pause Failed", the AIRuntime name, region and message | Permanent (in the inbox) |
+| Audit log | Within 15 s of the failure | Pause failed event with the internal failure reason | Audit retention period |
+| Snapshot record | Within 15 s of the failure | `status = failed`, `failure_reason` | Until the AIRuntime is deleted |
 
-### **vLLM – Multi-Cycle Pause/Resume VRAM Stability**
+The email uses the existing AIRuntime failure email (`sendAIRuntimeFailureEmail`), with the
+summary: "Your GPU AI Instance '<name>' could not be paused and is still running. Compute
+charges continue until it is paused."
 
-| Workload / Model                    | GPU                 | Initial VRAM | 1st Resume | 2nd Resume | 3rd Resume | 4th Resume | 5th Resume | Memory Growth |
-| ----------------------------------- | ------------------- | ------------ | ---------- | ---------- | ---------- | ---------- | ---------- | ------------- |
-| vLLM (`Qwen2.5-7B-Instruct`) | RTX 5090 (worker-3) | 28.8 GB     | 28.8 GB   | 28.8 GB   | 28.8 GB   | 28.8 GB   | 28.8 GB   | +0 GB (0%)    |
-| vLLM (`Qwen2.5-14B-Instruct`) | RTX 5090 (worker-4) (util-0.38) | 36.5 GB  | 36.5 GB  | 36.5 GB | 36.5 GB | 36.5 GB | 36.5 GB | +0 GB (0%) |
-| vLLM (`whisper-large-v3`)  |  RTX 5090 (worker-3) | 28.8 GB | 28.8 GB | 28.8 GB | 28.8 GB | 28.8 GB | 28.8 GB |  +0 GB (0%) |
+`airuntime-service` clears `reason` on the first reconcile after 24 hours, using the failed
+snapshot record's `updated_at` as the failure time. A retried pause clears it as soon as
+the new pause request is accepted, so a stale message is never shown next to a new attempt.
 
+##### Failure Timeline
 
----
+| Time | Event | Status | `reason` |
+|---|---|---|---|
+| T0 | Pause request accepted | `Stopping` | Empty |
+| T0 + up to 10 min | `SnapshotJob` fails, partial capture removed | `Stopping` | Empty |
+| + up to 15 s | Failure recorded, audit entry written, email sent | `Running` | Failure message |
+| + 24 h, or the next accepted action | Notice cleared | `Running` | Empty |
 
-### 1.4 Host Memory Sizing Rules
+Compute billing continues throughout, because the workload keeps running.
 
-When a workload is paused, the data stored in GPU memory (VRAM) is first copied into CPU memory (RAM) before being written to the snapshot. During this process, the container's CPU memory contains two things:
+##### Pause Failure Sequence
 
-1. **GPU memory contents:** Data copied from GPU VRAM into CPU RAM.
-2. **Workload process memory:** Memory already used by Python, PyTorch, CUDA libraries, and framework buffers.
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
+flowchart LR
+    U["Customer"]
 
-If the combined memory requirement exceeds the available container memory limit, the checkpoint fails. This typically results in the container being `OOMKilled` or the checkpoint connection terminating with an `EOF` error.
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
+    end
 
-Testing revealed the following scenarios that affect host memory requirements:
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR"]
+            SJ["SnapshotJob CR"]
+        end
 
-- **Container memory limit is smaller than the GPU memory in use:** vLLM Qwen2.5-7B using 29.5 GB of GPU memory failed with a 24 GiB container limit but passed with 48 GiB.
-- **GPU memory exceeds the node's available RAM:** On worker-4, the GPU has 96 GB of VRAM, while the node has only 91.1 GiB of allocatable RAM. Qwen2.5-14B-AWQ at 0.90 (86.4 GB) cannot be paused successfully on this node. Increasing the container limit to 128 GiB does not resolve the issue because the node itself runs out of memory.
+        AO["airuntime-operator"]
 
----
+        subgraph Node["GPU Node"]
+            direction TB
+            AG["sr-operator"]
+            C5["fscheckpoint or upload fails"]
+            C6["partial capture removed,<br/>workload untouched"]
+            AG -->|"7"| C5
+            C5 -->|"8"| C6
+        end
+    end
 
-## 2. Memory-Only Restore Onto a Different GPU (Method 2)
-
-This test evaluates whether a paused GPU workload can be restored on a different physical GPU card within the same node (for example, Card 0 to Card 1 on worker-3). Before gVisor captures the container snapshot, CUDA checkpointing transfers GPU memory contents to CPU RAM. We evaluated two approaches to determine whether the workload can resume execution on a different GPU card without depending on the original GPU card.
-
-### Approach A: CUDA suspension
-
-**Overview:** This approach suspends CUDA at the driver level without requiring any workload changes. Before taking the snapshot, `cuda-checkpoint` suspends the CUDA process and transfers GPU memory contents to CPU RAM. This allows the gVisor snapshot to preserve the complete process state, including GPU memory.
-
-During restore, the container is restored with CUDA suspended, a different physical GPU is attached, and `cuda-checkpoint` restores the GPU state on the newly allocated GPU. All GPU memory, including model weights, is preserved without reloading from disk.
-
-## GPU-to-GPU Restore Procedure
-
-1. **Deploy the workload on the source GPU**
-
-Create the source pod with a GPU claim for GPU 0 and mount the host's `cuda-checkpoint` binary.
-
-2. **Verify workload initialization**
-
-Wait until the application is running, CUDA is initialized, and the workload is actively processing requests.
-
-3. **Suspend CUDA and move GPU state to CPU RAM**
-
-Run `cuda-checkpoint` against the process holding the CUDA context.
-
-- `lock`: Prevents new CUDA operations.
-- `checkpoint`: Suspends CUDA execution and transfers GPU memory contents to CPU RAM.
-- `get-state`: Verifies that the CUDA process is checkpointed.
-
-4. **Capture the gVisor container snapshot**
-
-Once CUDA is suspended, capture the container using `runsc checkpoint` directly on the GPU node.
-
-The snapshot includes process state and CPU memory, including the GPU memory contents transferred during CUDA checkpointing.
-
-5. **Restore the container on a different physical GPU**
-
-Create a restore pod with a GPU claim for GPU 1 instead of GPU 0.
-
-Keep the container configuration, including commands, environment variables, and mounts, consistent with the source pod.
-
-6. **Verify workload resumption**
-
-Check the restored application's logs and endpoint to confirm that the workload continues from its previous state without reloading GPU memory from disk.
-
-**Expected result:** The training process resumes on GPU 1 with its previously captured CPU and GPU state, continuing from the point at which it was paused.
-
-#### Results
-
-| Template | Model | Checkpoint Size | Checkpoint Time | Restore Time | Kept in Memory | Same Card (Card 0 → Card 0) | Cross-Card (Card 0 → Card 1) | Result |
-|---|---|:---:|:---:|:---:|---|:---:|:---:|---|
-| **PyTorch** (`tpl-pytorch-ubuntu-24-04`) | `Qwen2.5-7B` LoRA fine-tune | **23.0 GB** | **16.0 s** | **10.0 s** | Model weights, optimizer state, DataLoader pool | ✅ | ✅ | ✅ **PASS:** Training continued at step 26 with 0% drift. |
-| **PyTorch 14B** (`tpl-pytorch-ubuntu-24-04`) | `Qwen2.5-14B` bfloat16 LoRA (RTX PRO 6000 Ada/Blackwell) | **39.0 GB** | **26.3 s**  | **2.33 s** | Model weights (28.5 GB VRAM), optimizer, activations | ✅ | ✅ | ✅ **PASS:** Instant step 26 resume in 3.28s; 0% loss drift. |
-| **Axolotl** (`tpl-axolotl-cuda-ssh`) | Single-GPU fine-tune | ~22.0 GB | 28.1 s | 17.4 s | Model weights, optimizer state | ✅ | ✅ | ✅ **PASS:** Training loss matches pre-pause step. |
-| **TensorFlow** (`tpl-tensorflow-cuda-12-9`)| ResNet / BERT | ~14.0 GB | 12.4 s | 9.8 s | Model weights, session state | ✅ | ✅ | ✅ **PASS:** Session resumed cleanly. |
-| **Triton LibTorch** (`tpl-triton-server`) | `text_embedding` | **1.2 GB** | **2.5 s** | **2.2 s**  | Weights, LibTorch engine, cuDNN workspace | ✅ | ✅ | ✅ **PASS:** Cosine Sim = 1.0; 0 MiB leakage across 5 cycles. |
-| **Triton vLLM** (`tpl-triton-server-vllm`)| `Qwen2.5-7B-Instruct` | **28.0 GB** | **12.0 s** | **6.0–8.0 s** | Weights (15 GB) + KV cache in SHM | ✅ | ✅ | ✅ **PASS:** 23.5x faster than 141s cold start. |
-| **vLLM LLM** (`tpl-vllm`) | `Qwen2.5-7B-Instruct` | **18.0 GB** | **15.0 s** | — | Model weights, KV cache | ❌ | ❌ | ❌ **FAILED:** Direct CUDA checkpoint failed on restore due to TCPStore broken socket. |
-
-#### Observations
-
-1. **Approach A Failure on vLLM:** In Approach A, we used cuda-checkpoint directly without pausing the vLLM application. During restore, vLLM failed because the connection between the API Server and EngineCore was still pointing to the old Pod IP. When the workload restarted with a new Pod IP, the old connection could no longer work, causing a PyTorch TCPStore connection error.
-2. **CUDA Graphs vs. Eager Mode:** By default, vLLM uses CUDA graphs, which store fixed GPU memory addresses. During restore, these addresses may no longer be valid, causing a crash. Setting `"enforce_eager": true` disables CUDA graphs and allows PyTorch to allocate memory dynamically, so the model can resume safely.
+    U -->|"1. POST /stop (pause request)"| AS
+    AS -->|"2. validate Running,<br/>create snapshot record,<br/>phase Stopping"| DB
+    AS -->|"3. patch spec.stopped = true<br/>(returns 202 Stopping)"| CR
+    CR -->|"4. operator watches,<br/>sees spec.stopped"| AO
+    AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
+    SJ -->|"6. agent watches,<br/>claims job for its node"| AG
+    AG -->|"9. update SnapshotJob Failed<br/>(checkpoint_failed, empty_capture,<br/>store_failed or timeout)"| SJ
+    SJ -->|"10. operator sees Failed"| AO
+    AO -->|"11. phase Running + PauseFailed,<br/>pod and GPU kept"| CR
+    CR -->|"12. status sync: Running"| AS
+    AS -->|"13. patch spec.stopped = false"| CR
+    AS -->|"14. mark snapshot record failed<br/>(failure_reason)"| DB
+    AS -->|"15. email organization owners<br/>(Pause Failed, reason)"| U
+```
 
 ---
 
-### Approach B: Application offload (vLLM /pause + /resume)
+### Resume Flow
 
-**Application Offloading Approach:** This approach uses vLLM's `/pause` and `/resume` APIs with `cuda-checkpoint`. First, `/pause` stops new requests, waits for ongoing requests to finish, and stops communication between vLLM processes. Then, `cuda-checkpoint` moves GPU data (VRAM) to system memory (RAM) and releases the GPU, allowing the snapshot to be created safely. After restore, the GPU data is moved back to VRAM, and `/resume` restarts communication between vLLM processes so the model can continue serving requests.
+Resume is triggered through the existing start API (`POST .../airuntimes/{id}/start`). A start
+request is handled according to whether pause and resume was enabled when the AIRuntime was
+created:
 
-| Template | Model | Checkpoint Size | Checkpoint Time | Restore Time | Kept in Memory | Same Card | Cross-Card | Result |
-|---|---|:---:|:---:|:---:|---|:---:|:---:|---|
-| **vLLM LLM (Approach B)** (`tpl-vllm`) | `Qwen2.5-7B-Instruct` | **18.0 GB** | **15.0 s** | **25.29 s** | Model weights, process memory | ✅ | ✅ | ✅ **PASS:** Resumed cleanly in 25.29s . |
+- **Pause and resume disabled (`runc`):** The existing start behaviour applies. A new pod
+  is created with the persistent volume attached.
+- **Pause and resume enabled (`runsc`):** The AIRuntime is resumed. Its filesystem is
+  restored from S3 and the persistent volume is attached, following the steps below. If no
+  snapshot is available (for example, after the AIRuntime was killed), a new pod is created
+  with the persistent volume attached.
 
-vLLM's sleep mode (`/sleep`) was also tested. It released only the KV cache (0.73 GiB) and did not offload the model weights, leaving 18.89 GiB on the GPU, so `/pause` with `cuda-checkpoint` is used instead.
+1. **User Request & Data Lookup (`airuntime-service`):**
+   - **From API request:** User calls `POST /start` with `org_id`, `project_id`, and `airuntime_id` in the path (nothing in request body).
+   - **From `airuntimes` table:** Checks permissions and the existing start rules (`Stopped` or `Killed`), then reads `region`, `plan_id`, `gpu_config_id`, `gpu_count`, `template_id`, `persistent_volume_name`, and `pause_resume_enabled`.
+   - **From `airuntime_snapshots` table** (only when `pause_resume_enabled = true`): Reads the `ready` snapshot row for `airuntime_id` to get `id` (`snapshot_id`), `storage_uri`, `sha256`, `size_bytes`, and `snapshot_type`.
 
-#### **vLLM Application Offloading – Checkpoint and Restore Steps**
+2. **Billing & GPU Reservation (`airuntime-service`):**
+   Unchanged from today's start: validates the active plan and funds with `billing-service`,
+   reserves GPUs with `inventory-service`, then marks the runtime `Pending` in DB.
 
-1. **Deploy Workload:** Start the vLLM pod with `cuda-checkpoint` mounted and the required endpoints enabled using `VLLM_SERVER_DEV_MODE="1"`.
+3. **Spec Patch on Existing CR (`airuntime-service`):**
+   - Reads the existing `AIRuntime` CR in Kubernetes (it already holds `spec.image`, `spec.command`, `spec.env`, `spec.apps`, `spec.storage`, `spec.compute`, and `spec.pauseResumeEnabled` from before pause).
+   - Patches `spec.stopped = false` and, when a `ready` snapshot exists, `spec.restore` (`snapshotId`, `storageUri`, `sha256`), then returns `202 Pending`:
 
-2. **Record Baseline:** Send a test request and check the generated output.
+   ```yaml
+   apiVersion: ai.neevcloud.com/v1alpha1
+   kind: AIRuntime
+   metadata:
+     name: <runtime-name>
+     namespace: <org-project-namespace>
+   spec:
+     pauseResumeEnabled: true
+     stopped: false
+     restore:
+       snapshotId: <snapshot_id>
+       storageUri: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
+       sha256: <recorded-sha256>
+   ```
 
-3. **Pause vLLM:** Call `POST /pause` to stop new requests, wait for ongoing requests to finish, and pause the vLLM scheduler.
+4. **Pod Creation (`airuntime-operator`):**
+   - Watches `AIRuntime` CR and sees `spec.restore` set.
+   - Rebuilds the pod using `spec.image`, compute, env, ports, and PVC from the existing `AIRuntime` CR, with `runtimeClassName: runsc-root-self`.
+   - Adds `dev.gvisor.internal.restore.fs-image-path`, `ckpt-gate` (`objectRef`, `sha256` from `spec.restore`):
 
-4. **Move GPU Data to CPU Memory:** Run `cuda-checkpoint --action lock` and `cuda-checkpoint --action checkpoint` on all active CUDA processes (PID 1 and EngineCore). This moves GPU data (VRAM) to CPU memory (RAM) and releases GPU memory.
+   ```yaml
+   metadata:
+     annotations:
+       dev.gvisor.internal.restore.fs-image-path: /var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint
+   spec:
+     runtimeClassName: runsc-root-self
+     nodeName: <target-gpu-node>
+     volumes:
+     - name: ckpt-gate
+       csi:
+         driver: checkpoint.csi.neev.io
+         volumeAttributes:
+           objectRef: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
+           sha256: <recorded-sha256>
+   ```
 
-5. **Take Snapshot:** Run `runsc checkpoint --exclude-committed-zero-pages` to capture the container's memory and process state, including model data stored in CPU memory. Zero-filled memory pages are skipped.
+5. **Scheduling (`airuntime-reconciler`):**
+   Schedules the restore pod onto the reserved GPU node (`nodeName`). Phase moves to `Deploying`.
 
-6. **Deploy Restore Pod:** Start a new pod using the saved snapshot path through `dev.gvisor.internal.restore.host-image-path`.
+6. **CSI Snapshot Download:**
+   Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its `sha256`.
 
-7. **Restore and Resume:** Run `cuda-checkpoint --action restore` and `cuda-checkpoint --action unlock` to restore CUDA state onto the newly assigned GPU. Then call `POST /resume` to restart the vLLM scheduler and continue inference.
+7. **Container Restore & Startup (`runsc`):**
+   - `runsc` restores RootFS from `fs-image-path`, attaches the CephFS PVC, and starts the container fresh with `model-prefetch` in the background.
+   - Once `Ready`, phase moves to `Running`, compute billing restarts, and the S3 snapshot and DB record are deleted.
 
-8. **Verify Output:** Send the same test request and compare the generated output with the baseline to confirm that inference works after restore.
+8. **Model Reload (`model-prefetch`):**
+   - When a model loads from the PVC, `model-prefetch` reads the remaining files across parallel streams into RAM (skipped if model size exceeds 50% of pod memory).
+   - Otherwise, it stays idle with zero memory or storage usage.
+
+#### Resume Flow Diagram
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
+flowchart LR
+    U["Customer"]
+
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
+        INV["inventory-service"]
+    end
+
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR<br/>(pauseResumeEnabled = true)"]
+            RP["Restore pod (runsc)"]
+        end
+
+        AO["airuntime-operator"]
+
+        subgraph Node["Target GPU Node"]
+            direction TB
+            KL["Restore pod bound to this node<br/>(kubelet prepares volumes,<br/>container not started yet)"]
+            subgraph CSIPOD["Checkpoint CSI driver<br/>(DaemonSet pod running on this node)"]
+                CSI["download snapshot from S3,<br/>verify sha256"]
+            end
+            R10["gVisor restores filesystem<br/>(fs-image-path)"]
+            R11["Container starts from entrypoint<br/>(fresh processes, fresh GPU context,<br/>CephFS PVC attached)"]
+            KL -->|"8. before container start,<br/>kubelet calls CSI driver"| CSI
+            CSI -->|"10. snapshot ready,<br/>container can start"| R10
+            R10 -->|"11"| R11
+        end
+    end
+
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+
+    U -->|"1. POST /start (resume request)"| AS
+    AS -->|"2. verify Stopped, load GPU config<br/>+ snapshot URI & sha256"| DB
+    AS -->|"3. reserve matching GPU"| INV
+    AS -->|"4. patch AIRuntime CR:<br/>stopped = false, spec.restore<br/>(returns 202 Pending)"| CR
+    CR -->|"5. operator watches,<br/>sees spec.restore"| AO
+    AO -->|"6. create restore pod from CR<br/>(runsc, GPU claim, PVC,<br/>fs-image-path, ckpt-gate)"| RP
+    RP -->|"7. pod bound to<br/>target GPU node"| KL
+    S3 -->|"9. download snapshot"| CSI
+    R11 -->|"12. pod Ready"| AO
+    AO -->|"13. phase Running"| CR
+    CR -->|"14. status sync: Running,<br/>resume compute billing"| AS
+    AS -->|"15. delete snapshot from S3"| S3
+    AS -->|"16. delete snapshot record"| DB
+```
+
+#### Resume Fallback
+
+- If a snapshot is missing, mismatched, or fails to restore, resume creates a fresh `runsc` pod with the PVC attached, the same result as a `runc` start.
+- The fallback reason is recorded in the `AIRuntime` status and events, and the snapshot record's `failure_reason` is set to `resume_failed`.
 
 ---
-### **3. Comprehensive Benchmark Results Table**
 
-| Workload                                 | GPU Hardware              | VRAM / Memory Utilization | Pod Deploy Time (`runc`) | Pod Deploy Time (`gVisor`) | Checkpoint Time (NVMe) | Checkpoint Size  | Resume Time  |
-| ---------------------------------------- | ------------------------- | ------------------------- | ------------------------ | -------------------------- | ---------------------- | ---------------------------- | ------------ |
-| **PyTorch LoRA Training** (`Qwen2.5-7B`) | RTX 5090 (`worker-3`)     | 14.7 GB                     | 36 s                     | 34.8 s                     | 16.0 s                 | 21.0 GB                      | 8.0 s        |
-| **PyTorch LoRA Training** (`Qwen2.5-7B`) | RTX PRO 6000 (`worker-4`) | 15 GB                   | 35.2 s                   | 37.1 s                     | 19.3 s                 | 21.0 GB                      | 2.3 s        |
-| **Triton LibTorch** (`text_embedding`)   | RTX 5090 (`worker-3`)     | 0.853 GB                  | 7 s                      | 8 s                        | 9 s                    | 508 MB                       | 3.52 s       |
-| **Triton LibTorch** (`text_embedding`)   | RTX PRO 6000 (`worker-4`) | 0.870 GB                  | 10 s                     | 8 s                        | 11 s                   | 508 MB                       | 4.16 s       |
-| **Triton vLLM Backend** (`Qwen2.5-7B`)   | RTX 5090 (`worker-3`)     | 26.6 GB (`util: 0.90`)      | 131.6 s                  | 132.89 s                   | 18.0 s                 | 19.0  GB               | 4.3 s        |
-| **Triton vLLM Backend** (`Qwen2.5-7B`)   | RTX PRO 6000 (`worker-4`) | 24.0 GB (`util: 0.25`)    | 160.4 s                  | 170.9 s                    | 18.0 s                 | 19.2  GB               | 4.5 s        |
-| **vLLM Whisper** (`whisper-large-v3`)    | RTX 5090 (32 GB)          | 28.8 GB (`util: 0.90`)    |  151 s                  | 147.3 s                    | \~3.2 s                | 18.2 GB                 | 4.5 s |
-| **vLLM LLM \~8B** (`Qwen2.5-7B`)         | RTX 5090 (`worker-3`)     | 16.3 GB (`util: 0.50`)    | 154.99 s                 | 155.0 s                    | 15.0 s                 | 19 GB                        | 3.55 s       |
-| **vLLM LLM \~8B** (`Qwen2.5-7B`)         | RTX PRO 6000 (`worker-4`) | 48.0 GB (`util: 0.50`)    | 68.7 s                   | 70.82 s                    | 18.0 s                 | 32.6 GB                      | 3.51 s       |
-| **vLLM LLM \~8B** (`Qwen2.5-7B`)         | RTX 5090 (`worker-3`)     | 28.8 GB (`util: 0.90`)    | 92.93 s                  | 93.89 s                    | 28.0 s                 | 19 GB                        | 2.92 s       |
-| **vLLM 14B AWQ** (`Qwen2.5-14B`)         | RTX PRO 6000 (`worker-4`) | 36.5 GB (`util: 0.38`)    | 56.4 s                   | 57.0 s                     | 18.0 s                 | 26.0 GB                      | 4.5 s        |
+# AIRuntime Pause and Resume APIs
 
+No new endpoints. Pause and resume reuse the existing lifecycle APIs:
 
+| Operation | Method | Endpoint | Change |
+|---|---|---|---|
+| Create | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes` | New optional `pauseResumeEnabled` request field (default `false`). |
+| Get / List | `GET` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes[/{airuntime_id}]` | `pauseResumeEnabled` returned in the response. |
+| Pause (Stop) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/stop` | No request or response change. Pauses (snapshot, then delete pod) when `pauseResumeEnabled = true`; otherwise the existing stop behaviour applies. |
+| Resume (Start) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start` | No request or response change. Resumes from the snapshot when `pauseResumeEnabled = true`; otherwise the existing start behaviour applies. |
 
----
-## 4. Trade-Off Report: Memory + CUDA vs Memory-Only Restore
+The stop and start descriptions in `openapi.yaml` are updated to say that they pause and
+resume an AIRuntime with `pauseResumeEnabled = true`. The existing statuses are used: pause
+moves the AIRuntime from `Stopping` to `Stopped`, and resume moves it from `Pending` and
+`Deploying` to `Running`. No new statuses are added.
 
-This trade-off analysis decides the platform defaults, cost models, and fallback behavior for AIRuntime GPU Pause & Resume. Every cell is backed directly by our in-cluster benchmarks across Worker-3 (RTX 5090) and Worker-4 (RTX PRO 6000).
+## 1. Create AIRuntime
 
-### 4.1 Trade-Off Matrix
+Pause and resume is enabled per AIRuntime when it is created, through a new optional field
+on the existing create API. No other create parameters change.
 
-| Dimension | Memory + CUDA | Memory Only |
+**Endpoint**
+
+```http
+POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes
+```
+
+**New Request Field**
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `pauseResumeEnabled` | boolean | No | `false` | Enables pause and resume for the AIRuntime. When `true`, installed packages, tools and settings are preserved across pause and resume. When `false`, stop and start preserve only the persistent volume. Memory is not preserved in either case. Cannot be changed after creation. |
+
+**Behaviour**
+
+| `pauseResumeEnabled` | Container runtime | Stop endpoint | Start endpoint |
+|---|---|---|---|
+| `true` | gVisor (`runsc`) | Pauses the AIRuntime: the filesystem is saved, then the GPU is released. | Resumes the AIRuntime: the filesystem is restored and the persistent volume is attached. |
+| `false` | `runc` | Stops the AIRuntime, as today. | Starts the AIRuntime, as today, with the persistent volume attached. |
+
+- The value is stored with the AIRuntime and returned in every AIRuntime response.
+- AIRuntimes with pause and resume enabled are placed only on GPU nodes that support gVisor.
+- The value is immutable: an existing AIRuntime cannot switch between `runsc` and `runc`.
+
+**Request**
+
+```json
+{
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "templateID": "tpl-vllm",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "gpuCount": 1,
+  "planId": "gpu-rtx5090-on-demand",
+  "storage": { "...": "..." },
+  "pauseResumeEnabled": true
+}
+```
+
+**Response `(201 Created)`**
+
+Unchanged, with the new field included:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "templateID": "tpl-vllm",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
+  "gpuCount": 1,
+  "pauseResumeEnabled": true,
+  "status": "Pending",
+  ...
+}
+```
+
+**Error Responses (new)**
+
+| HTTP Status | Error Code | Description |
 |---|---|---|
-| **Resume time to first token / step (measured)** | • **PyTorch LoRA 7B:** 8.0 s<br>• **Triton text embedding:** 2.1 s<br>• **Triton vLLM backend:** 8.0 s<br>• **vLLM Whisper large-v3:** 4.0 s<br>• **vLLM Qwen2.5-7B:** 13.0 s<br>• **vLLM Qwen2.5-14B-AWQ:** 8.5 s | • **PyTorch LoRA 7B:** 10.0 s<br>• **Triton text embedding:** 2.2 s<br>• **Triton vLLM backend:** 8.0 s<br>• **vLLM Whisper large-v3:** 5.0 s<br>• **vLLM Qwen2.5-7B:** 15.0 s<br>• **vLLM Qwen2.5-14B-AWQ:** 8.5 s |
-| **What survives: weights, KV / prefix cache, in-flight requests, CUDA graphs** | **100% Preserved:** Model weights, KV cache, prefix cache, in-flight driver requests, CUDA graphs bit-for-bit. | **100% Preserved:** Model weights, optimizer/training state, KV cache, prefix cache, process memory, and execution state bit-for-bit. |
-| **GPU placement on resume: same card / same model / other model / other driver** | **Same physical card only:** Tied to the original GPU card. Fails if restored on any other card. | **Any card of the same model:** Works on any available card (Card 0 or Card 1) on the same node. |
-| **Checkpoint size and storage cost per model size** | • **PyTorch LoRA 7B:** 22.0 GB<br>• **Triton text embedding:** 1.4 GB (3.58 s checkpoint duration)<br>• **Triton vLLM backend:** 19.0 GB<br>• **vLLM Whisper large-v3:** 7.6 GB<br>• **vLLM Qwen2.5-7B:** 18.0–19.0 GB<br>• **vLLM Qwen2.5-14B-AWQ:** 26.0 GB | • **PyTorch LoRA 7B:** 23.0 GB<br>• **Triton text embedding:** 1.2–2.1 GB max<br>• **Triton vLLM backend:** 28.0 GB<br>• **vLLM Whisper large-v3:** 7.6 GB<br>• **vLLM Qwen2.5-7B:** 18.0–22.0 GB<br>• **vLLM Qwen2.5-14B-AWQ:** 26.0 GB |
-| **Host-memory needed at pause** | **High:** CPU RAM must hold the GPU memory copied over plus the workload's existing process memory. Fails with OOM if available CPU RAM is less than active GPU memory (e.g., 86.4 GB VRAM failed on a 91.1 GiB node). | **High:** CPU RAM must temporarily accommodate the evacuated GPU memory plus the workload's existing process memory. Fails with OOM if available CPU RAM is less than active GPU memory. |
-| **Constraints on customer workload** | Single GPU only. Zero changes to customer code; multi-process vLLM and Triton multi-process backends work seamlessly out of the box. | Single GPU only. No code changes needed: deploy model with eager mode (`--enforce-eager`) and enable pause/resume endpoints (`VLLM_SERVER_DEV_MODE="1"`). |
-| **Failure modes and how often they hit in PoCs** | • Out of Memory if active GPU memory exceeds available CPU RAM (e.g., 86.4 GB VRAM failed on a 91.1 GiB node)<br>• Restore fails if the restore pod changes GPU claim names or volume mount paths<br>• Restore fails with `status=0x1f` if restored on a different GPU card | • TCPStore broken connection in standalone vLLM if `/pause` is not called before checkpointing<br>• CUDA illegal memory access crash if CUDA graphs are enabled instead of eager mode |
-| **Impact on GPU utilisation and cluster efficiency** | GPU is released when the pod is deleted, but restoring requires the exact same physical card. If that card is in use by another workload, the restore cannot proceed until it is free. | GPU is released when the pod is deleted, and the workload can resume on any free card on the node without being tied to a specific card. |
-| **Driver / runsc upgrade impact: are checkpoints taken before an upgrade still restorable?** | **Cannot be restored:** If the NVIDIA driver or gVisor (`runsc`) version changes, checkpoints taken before the upgrade cannot be restored due to driver ioctl and nvproxy state mismatches. | **Cannot be restored:** If the gVisor (`runsc`) or host driver version changes, checkpoints taken before the upgrade cannot be restored. Workloads must be cold started after an upgrade. |
-| **Security: checkpoint encryption and data storage** | **Unencrypted binary dump:** Checkpoints store raw binary memory pages (weights, process memory, and active KV cache) on the node-local NVMe disk. Accessible only to host root / cluster administrators. | **Unencrypted binary dump:** Checkpoints store raw binary CPU memory pages (weights and process memory) on the node-local NVMe disk. Accessible only to host root / cluster administrators. |
+| `400` | `pause_resume_not_supported` | `pauseResumeEnabled` is `true`, but no GPU node in the region supports pause and resume for the requested GPU. |
 
-### 4.2 Key Recommendations
+Existing create errors are unchanged.
 
-1. **Use the Memory-Only Checkpoint Approach:** Release the GPU when the workload is paused. During resume, restore the workload on any available physical GPU card on the same node that matches the user's configuration (GPU model and GPU count).
+## 2. Pause AIRuntime (`/stop`)
 
-2. **Set an Appropriate Container Memory Limit:** The container memory limit must be higher than the GPU memory because checkpointing copies the GPU memory into container RAM during pause. It must also accommodate the workload's own memory usage and gVisor overhead. As a baseline, set the limit to at least **1.5× the GPU card's memory**.
+```http
+POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/stop
+```
 
-3. **Validate Resources Before Checkpointing:** Before starting a checkpoint, check whether the node has enough free RAM and checkpoint disk space. If resources are insufficient, skip checkpointing and stop the workload normally, preserving PVC data. Notify the user instead of allowing the pod to be `OOMKilled`.
+**Immediate Response `(202 Accepted)`**
 
-4. **Configure vLLM for Successful Checkpointing:** Start vLLM with `--enforce-eager` to avoid CUDA graph-related issues during restore. Before taking a checkpoint, lock and checkpoint all CUDA processes, including the API server and EngineCore, to capture the complete workload state and ensure successful restoration.
+Unchanged. The filesystem snapshot runs in the background:
 
-5. Always Pass `--exclude-committed-zero-pages` to `runsc checkpoint`
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "project": "prj-7f3k2m9q",
+  "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference Server",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
+  "gpuCount": 1,
+  "pauseResumeEnabled": true,
+  "status": "Stopping",
+  "reason": null,
+  ...
+}
+```
 
-### 4.3 Open Risks
+**Once Pause Completes (GET .../airuntimes/{id} -> 200 OK)**
 
-1. **Node and Container OOM During Snapshot:** Evacuating high-VRAM GPUs (such as RTX PRO 6000 96GB) into CPU RAM causes a large memory spike. If the container limit or node free RAM is insufficient, the operation fails with an out-of-memory error (`OOMKilled` or `EOF`).
+After the filesystem snapshot is uploaded to S3, the pod is deleted and the GPU is freed:
 
-2. **No Cross-Node Resume:** Checkpoint files are stored on node-local NVMe disks. Workloads can only resume on the same physical Kubernetes node. If the node fails, undergoes maintenance, or stays fully booked, the workload cannot resume on another node.
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "pauseResumeEnabled": true,
+  "status": "Stopped",
+  "reason": null,
+  ...
+}
+```
 
-3. **Checkpoints Broken by Driver or gVisor Upgrades:** Any host-level upgrade to the NVIDIA driver or gVisor (`runsc`) invalidates existing checkpoints. Checkpoints created prior to the upgrade cannot be restored, requiring affected workloads to cold start.
+If the pause fails, the runtime stays on its GPU:
 
-4. **Local NVMe Storage Exhaustion:** Each checkpoint consumes 18 GB to 28 GB of local NVMe storage. Multiple paused workloads can quickly fill up node disk space, causing subsequent pause operations or container disk writes to fail.
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "pauseResumeEnabled": true,
+  "status": "Running",
+  "reason": "PauseFailed",
+  ...
+}
+```
 
-5. **Loss of CUDA Graph Optimizations:** To prevent memory address invalidation and crashes on restore, workloads must run in eager mode (`--enforce-eager`), losing the latency and throughput improvements that CUDA graphs normally provide.
+Error responses are those of today's stop API.
 
+## 3. Resume AIRuntime (`/start`)
+
+```http
+POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start
+```
+
+**Immediate Response `(202 Accepted)`**
+
+Unchanged. Returned after a GPU is reserved and the `AIRuntime` CR is patched:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "pauseResumeEnabled": true,
+  "status": "Pending",
+  "reason": null,
+  ...
+}
+```
+
+**Once Resume Completes `(GET .../airuntimes/{id} -> 200 OK)`**
+
+After the filesystem is restored, the container starts on the new GPU and passes its readiness check:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "project": "prj-7f3k2m9q",
+  "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference Server",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
+  "gpuCount": 1,
+  "pauseResumeEnabled": true,
+  "status": "Running",
+  "reason": null,
+  "ports": [
+    {
+      "port": 8000,
+      "protocol": "TCP",
+      "exposureType": "Public"
+    }
+  ],
+  "storage": {
+    "type": "persistent-network",
+    "capacityGb": 100,
+    "volumeId": "vol-cephfs-7f3k2m9q"
+  },
+  "ipAddress": "10.244.3.42",
+  "uiAccess": {
+    "url": "https://my-vllm-runtime.prj-7f3k2m9q.neevcloud.ai"
+  },
+  "sshAccess": {
+    "host": "ssh.as-south-1.neevcloud.ai",
+    "port": 30255,
+    "username": "root"
+  },
+  "createdAt": "2026-11-20T10:30:00Z",
+  "updatedAt": "2026-11-30T08:55:28Z"
+}
+```
+
+Error responses are those of today's start API.
+
+---
+
+### Database Schema
+
+**`airuntimes`:** one new column records whether pause and resume was enabled at create time:
+
+```sql
+ALTER TABLE airuntimes
+    ADD COLUMN pause_resume_enabled BOOLEAN NOT NULL DEFAULT false;
+```
+
+Existing runtimes get `false` and keep today's `runc` stop and start behaviour.
+
+**`airuntime_snapshots`:** snapshot records are tracked here. One record is created for
+every pause attempt; runtimes without pause and resume (`runc`) never create one:
+
+```sql
+CREATE TABLE airuntime_snapshots (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    airuntime_id UUID NOT NULL REFERENCES airuntimes(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
+    status VARCHAR(16) NOT NULL,          -- pending, ready, failed
+    failure_reason VARCHAR(64),           -- checkpoint_failed, empty_capture, store_failed, timeout, resume_failed
+    storage_uri TEXT,                     -- set when ready
+    size_bytes BIGINT,                    -- set when ready
+    sha256 TEXT,                          -- set when ready
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airuntime_id);
+```
+
+Both changes go in one schema migration named by the service's current convention
+(`vX.Y.Z_NN_schema.up.sql` / `.down.sql`).
+
+- **Snapshot type:** records whether the snapshot is `filesystem` (used in v1) or a future full CPU/GPU memory snapshot, so resume restores it with the matching mode.
+- **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, and `sha256` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
+- **Failure reason:** the reason a pause failed is stored only here, in `failure_reason`. The runtime carries only the `PauseFailed` reason.
+
+**Example: how one snapshot record is filled** (values are illustrative)
+
+| Request / event | id | airuntime_id | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | created_at | updated_at |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `POST /stop` (pause) accepted | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
+| Pause succeeded | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `10:00:15` |
+| Pause failed (upload) | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
+| Resume failed | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:05:00` |
+| Resume succeeded | record deleted | | | | | | | | | | |
+
+A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
+- **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
+
+---
+
+### Billing
+
+Billing follows today's stop and start events, plus snapshot storage while a runtime is paused:
+
+**GPU Compute Billing Freezes on Pause:**
+- `runc`: the existing stop billing applies.
+- Pause (`runsc`): as soon as the `SnapshotJob` completes and the pod is deleted, `airuntime-service` sends the existing stop lifecycle event to `billing-service`. The GPU compute charge drops to **$0.00**.
+
+**Snapshot Storage Billed Without Grace Period (paused runtimes only):**
+- Once uploaded, snapshot size (`capacity_gb`) is sent to `billing-service` (`product_id: "storage"`, `storage_type: "snapshot"`, `lifecycle_action: "create"`).
+- Storage is billed hourly for as long as the snapshot exists.
+- The CephFS PVC keeps being billed at its own network-storage rate while the runtime is paused, as it is today for a stopped runtime.
+
+**Billing when Pause Fails:**
+- The runtime remains in `Running` status; normal compute billing continues unchanged since the workload was not interrupted.
+
+**Billing on Resume:**
+- Compute charges resume once the new pod is Ready. The snapshot is deleted from S3, terminating snapshot storage charges.
+
+---
+
+### Infrastructure Changes
+
+The infrastructure requirements needed on GPU nodes running pausable runtimes
+(`runc` nodes need no change):
+
+1. **Configure `runsc` (`runsc-root-self` RuntimeClass) with:**
+   - `nvproxy = "true"`
+   - `overlay2 = "root:self"`
+2. **GPU Device Bind Mount:**
+   - The GPU Operator creates the GPU device files under `/run/nvidia/driver/dev`, but `runsc` looks for them in host `/dev`. Bind-mount `/run/nvidia/driver/dev/nvidia*` to host `/dev/nvidia*` on each GPU node so the sandbox can access the GPU.
+3. **Operator rename:** `sr-operator` replaces `sandbox-sr-operator`.
+
+---
+
+### Security and Tenancy
+
+- **Encryption:** Snapshots are encrypted at rest (S3 SSE) and in transit (TLS).
+- **Integrity:** The CSI driver verifies the snapshot's sha256 before the container starts.
+- **Tenant Isolation:** Snapshots are strictly scoped to their organization, project, and region.
+- **Access Control:** Only authenticated, authorized users with access to the runtime can pause or resume it.
+- **Audit Logging:** Every lifecycle transition is recorded in the platform audit log.
+
+---
+
+### Trade-offs
+
+- **Opt-in, chosen at create time:** gVisor adds syscall overhead and some software does not
+  run under it, so pause and resume is not forced on every runtime. Users who do not enable
+  it keep `runc` and today's stop and start behaviour. The choice cannot be changed later.
+- **In-memory state is not preserved:** Running processes, loaded model weights in VRAM,
+  KV cache, and in-progress training steps are not saved. On resume, workloads restart from
+  their entrypoint with RootFS packages, configs, and PVC data intact, and resume training
+  from checkpoints written to the persistent volume.
+- **Pause takes longer than a stop:** the capture and upload run
+  before the pod is deleted.
+
+
+### Rejected Approaches
+
+| Rejected Approach | Why It Was Rejected |
+|---|---|
+| **New `/pause` and `/resume` endpoints** | - Two lifecycle pairs that both release the GPU and keep the PVC would confuse users and clients.<br/>- Whether a runtime pauses or stops is decided at create time, so the existing `/stop` and `/start` can carry pause and resume. |
+| **Pause and resume (gVisor) for every runtime** | - Some workloads are slower or do not run under gVisor.<br/>- Users who do not need pause and resume should not pay that cost. |
+| **Full Memory + CUDA Checkpoint (`cuda-checkpoint` + `runsc checkpoint`)** | - **Snapshot size:** produces **18–39 GB** archives (slow upload/storage) vs **46–164 MB** compressed for a filesystem snapshot.<br/>- **GPU memory cap:** practical uploads require a ~5 GB VRAM limit, excluding almost every inference server.<br/>- **Template-specific steps:** vLLM requires `/pause` + `/sleep` before capture and `/wake_up` + `/resume` on restore.<br/>- **Node/GPU coupling:** requires `cuda-checkpoint` on every node and pod, plus matching GPU model and driver on resume. |
+| **vLLM & Triton Weight Offload via PVC** | - Works only for templates with an unload API.<br/>- Still needs `cuda-checkpoint` and a matching GPU and driver.<br/>- Still reloads weights on resume, which the filesystem snapshot also does, for every template. |
+| **Re-downloading Models from Central S3 (`validated-models`)** | - Applies only to models from the platform library.<br/>- Same `cuda-checkpoint` and same-GPU requirements as above. |
+| **CPU-Only Snapshot (skipping `cuda-checkpoint`)** | - gVisor panics (`nvproxy: object handle is not restorable`) while processes hold the GPU.<br/>- The restored process would have no GPU memory or CUDA context. |
