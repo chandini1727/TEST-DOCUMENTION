@@ -313,19 +313,30 @@ flowchart LR
 
 #### Pause and Resume States and Failure Handling
 
-A pause can fail at two points:
+A pause can fail in two ways, and the user is told differently in each:
 
-- **When the request is made.** The stop request is rejected before anything changes and
-  the error is returned in the response.
-- **After the request is accepted.** The snapshot fails while it is being taken. The
-  capture runs with `--leave-running`, so the workload is never suspended: a failed pause
-  removes any partial capture and returns the AIRuntime to `Running` on the same GPU.
+- **Validation error (synchronous).** `POST /stop` is rejected before the pause starts.
+  The error is returned in the response to that request, and nothing else is sent.
+- **Pause failure (asynchronous).** `POST /stop` is accepted with `202`, and the snapshot
+  fails later while it is being taken. The response has already been sent, so the user is
+  told through the AIRuntime's `reason` field and by email.
 
-##### Pause Request Errors
+| | Validation error (synchronous) | Pause failure (asynchronous) |
+|---|---|---|
+| When it occurs | While `POST /stop` is handled, before anything changes | After `202`, while the AIRuntime is `Stopping` |
+| Response to `POST /stop` | `400`, `404` or `500` with `code` and `message` | `202` with `status: Stopping` |
+| Where the user sees the error | Only in the response to that request | In `reason` on `GET` and `List`, and in the console |
+| Error code shown to the user | Yes, in `code` | No; the code is stored in `airuntime_snapshots.failure_reason` |
+| Email | Not sent | Sent to the organization owners |
+| How long the error is shown | Only in that response | 24 hours, or until the next accepted stop, start or delete |
+| AIRuntime after the error | Unchanged status, still running | `Running` on the same GPU; the partial capture is removed |
 
-The stop API validates the request synchronously, before the AIRuntime or its CR is
-changed. A rejected request returns an error response instead of `202 Accepted`, with
-the existing error body:
+##### Validation Errors (Synchronous)
+
+The stop API validates the request before the AIRuntime or its CR is changed. A rejected
+request returns an error instead of `202 Accepted`, in the existing error body. No pause
+starts, `reason` is not set and no email is sent: the response is the only place the user
+sees the error.
 
 ```json
 {
@@ -333,14 +344,6 @@ the existing error body:
   "message": "cannot stop a GPU Instance in status Killed"
 }
 ```
-
-A rejected request is reported only to the caller that made it:
-
-- **Response:** the user receives the error code and message in the response to
-  `POST /stop`, and the console displays the message.
-- **AIRuntime:** no pause starts. The AIRuntime keeps its status and keeps running.
-- **No notification:** `reason` is not set and no email is sent, because the user already
-  sees the error in the response.
 
 These are the existing stop errors; pause and resume adds none.
 
@@ -352,11 +355,12 @@ These are the existing stop errors; pause and resume adds none.
 | `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
 | `500` | `internal_server_error` | The plan check, database update or CR patch fails. | failed to stop GPU Instance |
 
-##### Pause Error State Diagram
+##### Pause Failures (Asynchronous)
 
-The diagram shows a pause end to end, from the stop request until the result reaches the
-user. Each step can fail with one error, and every error takes the AIRuntime back to
-`Running` on the same GPU and notifies the user. `Stopping`, `Stopped` and `Running` are the
+The diagram shows an accepted pause end to end, from the stop request until the result
+reaches the user. Each step can fail with one error. The capture runs with
+`--leave-running`, so the workload is never suspended: every error removes the partial
+capture, takes the AIRuntime back to `Running` on the same GPU and notifies the user. `Stopping`, `Stopped` and `Running` are the
 existing statuses; the text in brackets names the step.
 
 ```mermaid
@@ -743,7 +747,7 @@ If the pause fails, the runtime stays on its GPU:
 ```
 
 Error responses are those of today's stop API, listed in
-[Pause Request Errors](#pause-request-errors).
+[Validation Errors (Synchronous)](#validation-errors-synchronous).
 
 ## 3. Resume AIRuntime (`/start`)
 
