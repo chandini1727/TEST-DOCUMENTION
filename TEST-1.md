@@ -364,7 +364,8 @@ flowchart LR
     S4("<b>Stopping (upload)</b><br/>capture uploaded to S3")
     S5(["<b>Stopped</b><br/>snapshot stored<br/>pod and GPU released"])
     F("<b>Running (pause failed)</b><br/>SnapshotJob Failed<br/>partial capture removed<br/>pod and GPU kept")
-    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to organization owners<br/>shown for 24 hours")
+    N("<b>Running (user notified)</b><br/>error message in reason<br/>console warning banner<br/>email to organization owners<br/>message shown for 24 hours")
+    C(["<b>Running (message cleared)</b><br/>reason is null again<br/>banner removed"])
 
     S0 -->|POST /stop| S1 -->|job claimed| S2 -->|capture done| S3 -->|files found| S4 -->|upload done| S5
     S1 -->|timeout| F
@@ -372,10 +373,11 @@ flowchart LR
     S3 -->|empty_capture| F
     S4 -->|store_failed| F
     F -->|next sync, within 15 s| N
+    N -->|after 24 hours, or on the next<br/>accepted stop, start or delete| C
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
-    class S5 ok
+    class S5,C ok
     class F,N fail
     linkStyle 5,6,7,8 stroke:#c62828,color:#c62828
 ```
@@ -386,6 +388,24 @@ flowchart LR
 | `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `empty_capture` | `runsc fscheckpoint` completes, but the capture holds no file. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
+
+The message is returned in the existing `reason` field of the AIRuntime response, so
+`GET` and `List` show it with no API change, and the console reads it from there:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "pauseResumeEnabled": true,
+  "status": "Running",
+  "reason": "Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again.",
+  ...
+}
+```
+
+The error code (`store_failed` and the others) is not part of the response. It is stored in
+`airuntime_snapshots.failure_reason` for operators and the audit log, because the response
+has no field for it and the message already tells the user what happened and what to do.
 
 ##### Pause Failure Sequence
 
