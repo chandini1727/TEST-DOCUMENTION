@@ -361,6 +361,7 @@ status (`Stopping` or `Running`), the step in brackets, and what the user sees i
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "16px"}}}%%
 stateDiagram-v2
+    direction LR
     state "Running" as Start
     Start: The workload runs on its GPU
     Start: The user sees status Running
@@ -414,6 +415,7 @@ stateDiagram-v2
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "16px"}}}%%
 stateDiagram-v2
+    direction LR
     state "Running" as Start
     Start: The workload runs on its GPU
     Start: The user sees status Running
@@ -472,6 +474,7 @@ stateDiagram-v2
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "16px"}}}%%
 stateDiagram-v2
+    direction LR
     state "Running" as Start
     Start: The workload runs on its GPU
     Start: The user sees status Running
@@ -535,6 +538,7 @@ stateDiagram-v2
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "16px"}}}%%
 stateDiagram-v2
+    direction LR
     state "Running" as Start
     Start: The workload runs on its GPU
     Start: The user sees status Running
