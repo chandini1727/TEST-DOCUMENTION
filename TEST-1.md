@@ -351,6 +351,7 @@ stop errors; pause adds none.
 
 ```mermaid
 stateDiagram-v2
+    direction LR
     [*] --> Running
     Running --> Stopping: POST /stop accepted (202)
     Pending --> Stopping: POST /stop accepted (202), no capture
@@ -375,6 +376,7 @@ changes nothing. In any other status the request is rejected (see
 
 ```mermaid
 stateDiagram-v2
+    direction LR
     [*] --> Stopped
     Stopped --> Pending: POST /start accepted (202)
     Killed --> Pending: POST /start accepted (202)
