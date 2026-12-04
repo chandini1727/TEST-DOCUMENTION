@@ -349,52 +349,69 @@ stop errors; pause adds none.
 
 ##### Pause State Diagram
 
+Each state lists what it means for the user. Errors are shown on the transition that
+reports them.
+
 ```mermaid
 stateDiagram-v2
     direction LR
+    Running: Workload on the GPU, compute charged
+    Running: After a failed pause, reason holds the message
+    Pending: GPU reserved, pod not yet started
+    Deploying: Pod starting, not yet Ready
+    Stopping: Filesystem captured and uploaded
+    Stopping: Workload keeps running, compute charged
+    Stopped: Snapshot stored, pod and GPU released
+    Stopped: Compute not charged, snapshot storage charged
+
     [*] --> Running
+    Running --> Running: POST /stop rejected, error code and message in the response
     Running --> Stopping: POST /stop accepted (202)
     Pending --> Stopping: POST /stop accepted (202), no capture
     Deploying --> Stopping: POST /stop accepted (202), no capture
     Stopping --> Stopped: snapshot stored, pod and GPU released
-    Stopping --> Running: pause failed, reason set, email sent
+    Stopping --> Running: pause failed, message in reason, email to org owners
     Stopped --> [*]
 ```
 
 | From | Event | To | Result for the user |
 |---|---|---|---|
+| `Running` | `POST /stop` rejected | `Running` | The response carries the error code and message, which the console shows as an error notification. Nothing changes and no email is sent (see [Pause Request Errors](#pause-request-errors)). |
 | `Running` | `POST /stop` accepted (`202`) | `Stopping` | The filesystem is captured and uploaded. The workload keeps running and compute is still charged. |
 | `Pending`, `Deploying` | `POST /stop` accepted (`202`) | `Stopping` | No workload is running yet, so no capture is taken. The pod is removed and the last stored snapshot, if any, is kept. |
 | `Stopping` | Snapshot stored | `Stopped` | The pod and GPU are released. Compute charges stop; snapshot storage is charged. |
-| `Stopping` | Pause failed | `Running` | The partial capture is removed and the AIRuntime keeps its GPU. `reason` holds the failure message and an email is sent (see [Pause Failure Messages](#pause-failure-messages)). |
+| `Stopping` | Pause failed | `Running` | The partial capture is removed and the AIRuntime keeps its GPU. Within 15 seconds the failure message is set in `reason` and shown in the console for 24 hours, and an email is sent to the organization owners (see [Pause Failure Messages](#pause-failure-messages)). |
 
 A `POST /stop` on an AIRuntime that is already `Stopping` or `Stopped` returns `202` and
-changes nothing. In any other status the request is rejected (see
-[Pause Request Errors](#pause-request-errors)).
+changes nothing.
 
 ##### Resume State Diagram
 
 ```mermaid
 stateDiagram-v2
     direction LR
+    Stopped: Snapshot stored, pod and GPU released
+    Killed: Removed by the platform, reason says why
+    Pending: GPU reserved, restore pod being created
+    Deploying: Snapshot restored, persistent volume attached
+    Running: Files restored, compute charged, snapshot deleted
+
     [*] --> Stopped
+    Stopped --> Stopped: POST /start rejected, error code and message in the response
     Stopped --> Pending: POST /start accepted (202)
     Killed --> Pending: POST /start accepted (202)
     Pending --> Deploying: restore pod scheduled on the reserved GPU
-    Deploying --> Running: filesystem restored, pod Ready
+    Deploying --> Running: pod Ready, or fresh pod if restore failed
     Running --> [*]
 ```
 
 | From | Event | To | Result for the user |
 |---|---|---|---|
+| `Stopped`, `Killed` | `POST /start` rejected | Unchanged | The response carries the existing start error, for example `insufficient_resources` when no GPU is available, which the console shows as an error notification. The snapshot is kept. |
 | `Stopped`, `Killed` | `POST /start` accepted (`202`) | `Pending` | A GPU is reserved. Compute is not charged until `Running`. |
 | `Pending` | Restore pod scheduled | `Deploying` | The stored snapshot is restored into the new pod and the persistent volume is attached. |
 | `Deploying` | Pod Ready | `Running` | The AIRuntime is usable with its installed packages, tools and settings. Compute charges restart and the snapshot is deleted. |
-
-If the snapshot is missing or cannot be restored, the AIRuntime still reaches `Running` on a
-fresh pod with the persistent volume attached (see [Resume Fallback](#resume-fallback)). A
-start that cannot get a GPU is rejected by the existing start API and the AIRuntime stays
-`Stopped`.
+| `Deploying` | Restore failed | `Running` | A fresh pod starts with the persistent volume attached. `reason` states that the saved files could not be restored (see [Resume Fallback](#resume-fallback)). |
 
 ##### Pause Failure Messages
 
