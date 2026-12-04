@@ -330,7 +330,7 @@ the existing error body:
 ```json
 {
   "code": "invalid_status",
-  "message": "cannot stop a GPU Instance in status Pending"
+  "message": "cannot stop a GPU Instance in status Killed"
 }
 ```
 
@@ -341,7 +341,7 @@ stop errors; pause adds none.
 
 | HTTP Status | Error Code | When it occurs | Message shown to the user |
 |---|---|---|---|
-| `400` | `invalid_status` | The AIRuntime is not `Running`, for example it is already `Stopping` or `Stopped`. | cannot stop a GPU Instance in status `<status>` |
+| `400` | `invalid_status` | The AIRuntime is in a status that cannot be stopped, for example `Killed`, `Failed` or `Terminating`. | cannot stop a GPU Instance in status `<status>` |
 | `400` | `invalid_status` | The status changed between validation and the update, for example a concurrent stop or delete. | GPU Instance status changed, retry the request |
 | `400` | `invalid_request` | The AIRuntime is on a reserved plan. | GPU Instances on a reserved plan cannot be stopped |
 | `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
@@ -349,34 +349,44 @@ stop errors; pause adds none.
 
 ##### State Machine
 
-The diagram shows the lifecycle of an AIRuntime created with pause and resume enabled.
-Steps 1 and 2 are the pause; 2a is a failed pause; steps 3 to 5 are the resume.
+The diagram shows every status of an AIRuntime created with pause and resume enabled, and
+the event that moves it between them. Only existing statuses are used.
 
 ```mermaid
 stateDiagram-v2
-    direction LR
-    [*] --> Running : created with pauseResumeEnabled = true
-    Running --> Stopping : 1. POST /stop accepted (202)
-    Stopping --> Stopped : 2. snapshot stored, pod and GPU released
-    Stopping --> Running : 2a. pause failed, reason set, email sent
-    Stopped --> Pending : 3. POST /start accepted (202)
-    Pending --> Deploying : 4. restore pod scheduled on the reserved GPU
-    Deploying --> Running : 5. filesystem restored, pod Ready
-
-    note right of Stopping
-        The workload keeps running on the GPU.
-        A pause fails on checkpoint_failed, empty_capture,
-        store_failed or timeout (10 minutes).
-    end note
+    [*] --> Pending : POST /airuntimes (pauseResumeEnabled = true)
+    Pending --> Deploying : GPU reserved, runsc pod scheduled
+    Deploying --> Running : filesystem restored (resume only), pod Ready
+    Running --> Stopping : POST /stop (pause)
+    Pending --> Stopping : POST /stop (no capture)
+    Deploying --> Stopping : POST /stop (no capture)
+    Stopping --> Stopped : snapshot stored, pod and GPU released
+    Stopping --> Running : pause failed, reason set, email sent
+    Stopped --> Pending : POST /start (resume)
+    Running --> Killed : OOM, eviction or GPU failure
+    Killed --> Pending : POST /start (resume)
+    Running --> Terminating : DELETE
+    Stopped --> Terminating : DELETE
+    Killed --> Terminating : DELETE
+    Terminating --> [*]
 ```
 
-| Status | Meaning | Compute billing |
-|---|---|---|
-| `Running` | The AIRuntime is running. After a failed pause (2a), `reason` holds the failure message. | Charged |
-| `Stopping` | The filesystem is being captured and uploaded. The workload keeps running. | Charged |
-| `Stopped` | The snapshot is stored; the pod and GPU are released. | Not charged; snapshot storage is charged |
-| `Pending` | Resume accepted: a GPU is reserved and the restore pod is being created. | Not charged until `Running` |
-| `Deploying` | The filesystem is restored into the new pod and the persistent volume is attached. | Not charged until `Running` |
+| From | Event | To | Result for the user |
+|---|---|---|---|
+| — | `POST /airuntimes` with `pauseResumeEnabled = true` | `Pending` | A GPU is reserved for a new `runsc` pod. |
+| `Pending` | Pod scheduled on the reserved GPU | `Deploying` | The container image is pulled; on resume, the filesystem is restored and the persistent volume attached. |
+| `Deploying` | Pod Ready | `Running` | The AIRuntime is usable and compute is charged. If the snapshot is missing or cannot be restored, a fresh pod is started instead (see [Resume Fallback](#resume-fallback)). |
+| `Running` | `POST /stop` accepted (`202`) | `Stopping` | The filesystem is captured and uploaded. The workload keeps running and compute is still charged. |
+| `Pending`, `Deploying` | `POST /stop` accepted (`202`) | `Stopping` | There is no running workload to capture: the pod is removed without a new snapshot, and the last stored snapshot, if any, is kept. |
+| `Stopping` | Snapshot stored | `Stopped` | The pod and GPU are released. Compute charges stop; snapshot storage is charged. |
+| `Stopping` | Pause failed | `Running` | The partial capture is removed and the AIRuntime keeps its GPU. `reason` holds the failure message and an email is sent (see [Pause Failure Messages](#pause-failure-messages)). |
+| `Stopped`, `Killed` | `POST /start` accepted (`202`) | `Pending` | Resume begins: a GPU is reserved and the stored snapshot is restored into the new pod. |
+| `Running` | OOM, eviction or GPU failure | `Killed` | Existing behaviour: `reason` says why. The last stored snapshot, if any, is kept for the next start. |
+| `Running`, `Stopped`, `Killed` | `DELETE` | `Terminating` | The pod, GPU claim and all snapshots of the AIRuntime are deleted. |
+
+A `POST /stop` on an AIRuntime that is already `Stopping` or `Stopped` returns `202` and
+changes nothing. A `POST /stop` in any other status not shown above is rejected (see
+[Pause Request Errors](#pause-request-errors)).
 
 ##### Pause Failure Messages
 
