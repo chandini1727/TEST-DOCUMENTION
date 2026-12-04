@@ -326,7 +326,7 @@ A pause can fail in two ways, and the user is told differently in each:
 | When it occurs | While `POST /stop` is handled, before anything changes | After `202`, while the AIRuntime is `Stopping` |
 | Response to `POST /stop` | `400`, `404` or `500` with `code` and `message` | `202` with `status: Stopping` |
 | Where the user sees the error | Only in the response to that request | In `reason` on `GET` and `List`, and in the console |
-| Error code shown to the user | Yes, in `code` | No; the code is stored in `airuntime_snapshots.failure_reason` |
+| Error shown to the user | Error code and message, in the response | Error message, in `reason` |
 | Email | Not sent | Sent to the organization owners |
 | How long the error is shown | Only in that response | 1 hour from when the error is sent to the user |
 | AIRuntime after the error | Unchanged status, still running | `Running` on the same GPU; the partial capture is removed |
@@ -855,7 +855,7 @@ Both changes go in one schema migration named by the service's current conventio
 
 - **Snapshot type:** records whether the snapshot is `filesystem` (used in v1) or a future full CPU/GPU memory snapshot, so resume restores it with the matching mode.
 - **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, and `sha256` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
-- **Failure reason:** the reason a pause failed is stored only here, in `failure_reason`. The runtime carries only the `PauseFailed` reason.
+- **Failure reason:** the error code of a failed pause is copied here from the `SnapshotJob`'s `status.failureReason` when `airuntime-service` syncs the failed job. The AIRuntime response carries only the error message in `reason`.
 
 **Example: how one snapshot record is filled** (values are illustrative)
 
