@@ -327,7 +327,7 @@ A pause can fail in two ways, and the user is told differently in each:
 | Response to `POST /stop` | `400`, `404` or `500` with `code` and `message` | `202` with `status: Stopping` |
 | Where the user sees the error | Only in the response to that request | In `reason` on `GET` and `List`, and in the console |
 | Error shown to the user | Error code and message, in the response | Error message, in `reason` |
-| Email | Not sent | Sent to the user who requested the pause |
+| Email | Not sent | Sent to the organization owners |
 | How long the error is shown | Only in that response | 1 hour from when the error is sent to the user |
 | AIRuntime after the error | Unchanged status, still running | `Running` on the same GPU; the partial capture is removed |
 
@@ -381,7 +381,7 @@ flowchart LR
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
-| `timeout` | The `SnapshotJob` is not `Ready` within 10 minutes, for example because the node or `sr-agent` is unresponsive. It can occur at any step; `airuntime-operator` then marks the job `Failed`. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
+| `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes—either because `sr-agent` on the GPU node did not pick up the job, or because capturing, compressing, or uploading the RootFS took longer than 10 minutes. `airuntime-operator` stops waiting and marks the job `Failed`. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
 | `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `empty_capture` | `runsc fscheckpoint` completes, but the capture holds no file. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
@@ -392,7 +392,7 @@ For all four failures:
 2. The partial capture is deleted.
 3. The existing pod keeps running and the GPU stays allocated; compute is still charged.
 4. The AIRuntime status returns to `Running`.
-5. Within 15 seconds, the error message is set in `reason` and an email is sent to the user who requested the pause.
+5. Once `airuntime-service` syncs the failure, the error message is set in `reason` and an email is sent to the user.
 6. The message is cleared from `reason` after 1 hour.
 
 The message is returned in the existing `reason` field of the AIRuntime response, so
@@ -408,10 +408,6 @@ The message is returned in the existing `reason` field of the AIRuntime response
   ...
 }
 ```
-
-The error code (`store_failed` and the others) is not part of the response. It is stored in
-`airuntime_snapshots.failure_reason` for operators and the audit log, because the response
-has no field for it and the message already tells the user what happened and what to do.
 
 ##### Pause Failure Sequence
 
