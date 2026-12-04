@@ -347,62 +347,137 @@ stop errors; pause adds none.
 | `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
 | `500` | `internal_server_error` | The plan check, database update or CR patch fails. | failed to stop GPU Instance |
 
-##### Pause Error State Diagram
+##### Pause Error State Diagrams
 
-While the AIRuntime is `Stopping`, the pause runs in four stages. Each stage can fail with
-one error; every error returns the AIRuntime to `Running` on the same GPU and notifies the
-user. The `timeout` error applies to the whole pause and is shown on the first stage, where
-an unresponsive node or agent leaves the job unclaimed.
+A pause that is accepted can fail with one of four errors. Each error has its own diagram
+below, from the stop request to the moment the user is notified. The diagrams share the
+states in this table; `Stopping` and `Running` are the existing statuses, and the text in
+brackets names the step.
+
+| State | What happens | Shown to the user |
+|---|---|---|
+| `Running` | The AIRuntime runs on its GPU. | `status: Running` |
+| `Stopping` (request accepted) | `POST /stop` is validated, the snapshot record is created, `spec.stopped` is set on the CR and `202` is returned. | `202` response with `status: Stopping` |
+| `Stopping` (snapshot job created) | `airuntime-operator` has created the `SnapshotJob`. | `status: Stopping` |
+| `Stopping` (capture) | `sr-agent` has claimed the job and runs `runsc fscheckpoint`. The workload keeps running. | `status: Stopping` |
+| `Stopping` (verify) | The capture is checked to hold at least one file. | `status: Stopping` |
+| `Stopping` (upload) | The capture is compressed and uploaded to S3, with retries. | `status: Stopping` |
+| `Stopping` (job failed) | `sr-agent` marks the `SnapshotJob` `Failed` with the error and removes the partial capture. | `status: Stopping` |
+| `Running` (pause failed) | `airuntime-operator` sees the failed job and sets the phase back to `Running`. The pod and GPU are kept. | `status: Running`; compute charges continue |
+| `Running` (user notified) | On its next sync, within 15 seconds, `airuntime-service` records the error in `airuntime_snapshots.failure_reason`, sets `reason`, clears `spec.stopped`, sends the email and writes the audit entry. | `reason` holds the error message, shown in the console as a warning banner; email "GPU AI Instance Pause Failed" to the organization owners |
+| `Running` (message cleared) | 24 hours have passed, or a new stop, start or delete request was accepted. | `status: Running`, `reason: null` |
+
+###### `checkpoint_failed`
+
+- **When it occurs:** `runsc fscheckpoint` exits with an error.
+- **Message shown to the user:** "Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again."
 
 ```mermaid
 stateDiagram-v2
     direction LR
+    state "Stopping (request accepted)" as Accepted
+    state "Stopping (snapshot job created)" as Job
+    state "Stopping (capture)" as Capture
+    state "Stopping (job failed)" as JobFailed
+    state "Running (pause failed)" as PauseFailed
+    state "Running (user notified)" as Notified
+    state "Running (message cleared)" as Cleared
+
+    [*] --> Running
+    Running --> Accepted: POST /stop (202)
+    Accepted --> Job: SnapshotJob created
+    Job --> Capture: agent claims the job
+    Capture --> JobFailed: fscheckpoint exits with an error
+    JobFailed --> PauseFailed: phase set to Running
+    PauseFailed --> Notified: sync within 15 s
+    Notified --> Cleared: after 24 h or next request
+    Cleared --> [*]
+```
+
+###### `empty_capture`
+
+- **When it occurs:** `runsc fscheckpoint` completes, but the capture holds no file.
+- **Message shown to the user:** "Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again."
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "Stopping (request accepted)" as Accepted
+    state "Stopping (snapshot job created)" as Job
+    state "Stopping (capture)" as Capture
+    state "Stopping (verify)" as Verify
+    state "Stopping (job failed)" as JobFailed
+    state "Running (pause failed)" as PauseFailed
+    state "Running (user notified)" as Notified
+    state "Running (message cleared)" as Cleared
+
+    [*] --> Running
+    Running --> Accepted: POST /stop (202)
+    Accepted --> Job: SnapshotJob created
+    Job --> Capture: agent claims the job
+    Capture --> Verify: fscheckpoint completed
+    Verify --> JobFailed: capture holds no file
+    JobFailed --> PauseFailed: phase set to Running
+    PauseFailed --> Notified: sync within 15 s
+    Notified --> Cleared: after 24 h or next request
+    Cleared --> [*]
+```
+
+###### `store_failed`
+
+- **When it occurs:** The upload to S3 fails after its retries.
+- **Message shown to the user:** "Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again."
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "Stopping (request accepted)" as Accepted
     state "Stopping (snapshot job created)" as Job
     state "Stopping (capture)" as Capture
     state "Stopping (verify)" as Verify
     state "Stopping (upload)" as Upload
-    state "Running (pause failed)" as Failed
+    state "Stopping (job failed)" as JobFailed
+    state "Running (pause failed)" as PauseFailed
     state "Running (user notified)" as Notified
+    state "Running (message cleared)" as Cleared
 
-    [*] --> Job: POST /stop (202)
+    [*] --> Running
+    Running --> Accepted: POST /stop (202)
+    Accepted --> Job: SnapshotJob created
     Job --> Capture: agent claims the job
     Capture --> Verify: fscheckpoint completed
     Verify --> Upload: capture holds files
-    Upload --> Stopped: snapshot stored
-    Stopped --> [*]
-
-    Job --> Failed: timeout
-    Capture --> Failed: checkpoint_failed
-    Verify --> Failed: empty_capture
-    Upload --> Failed: store_failed
-
-    Failed --> Notified: within 15 s, reason set and email sent
-    Notified --> Running: after 24 h or next stop, start or delete
-    Running --> [*]
+    Upload --> JobFailed: upload fails after retries
+    JobFailed --> PauseFailed: phase set to Running
+    PauseFailed --> Notified: sync within 15 s
+    Notified --> Cleared: after 24 h or next request
+    Cleared --> [*]
 ```
 
-| State | Meaning | Shown to the user |
-|---|---|---|
-| `Stopping` (snapshot job created) | `airuntime-operator` has created the `SnapshotJob`; the agent on the node has not yet claimed it. | `status: Stopping` |
-| `Stopping` (capture) | `runsc fscheckpoint` saves the filesystem to the node. The workload keeps running. | `status: Stopping` |
-| `Stopping` (verify) | The capture is checked to hold at least one file. | `status: Stopping` |
-| `Stopping` (upload) | The capture is compressed and uploaded to S3, with retries. | `status: Stopping` |
-| `Running` (pause failed) | The `SnapshotJob` is `Failed`. The partial capture is removed, the pod and GPU are kept, and the error is recorded in `airuntime_snapshots.failure_reason`. | `status: Running`; compute charges continue. |
-| `Running` (user notified) | `airuntime-service` has picked up the failure on its next sync. | The failure message in `reason`, shown in the console as a warning banner; an email "GPU AI Instance Pause Failed" to the organization owners; an audit log entry. |
-| `Running` | The message has expired or a new request was accepted. | `status: Running`, `reason: null` |
+###### `timeout`
 
-##### Pause Failure Messages
+- **When it occurs:** The `SnapshotJob` is not `Ready` within 10 minutes of being created, for example because the node or `sr-agent` is unresponsive. The deadline covers every step, so the job can time out during capture or upload as well.
+- **Message shown to the user:** "Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again."
 
-Every failure is reported on the `SnapshotJob`, which has a 10-minute deadline. The user
-sees only the message in `reason`; the failure reason is kept for operators in
-`airuntime_snapshots.failure_reason`.
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "Stopping (request accepted)" as Accepted
+    state "Stopping (snapshot job created)" as Job
+    state "Stopping (job failed)" as JobFailed
+    state "Running (pause failed)" as PauseFailed
+    state "Running (user notified)" as Notified
+    state "Running (message cleared)" as Cleared
 
-| Failure reason | When it occurs | Message shown to the user |
-|---|---|---|
-| `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
-| `empty_capture` | `runsc fscheckpoint` succeeds but the capture holds no file. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
-| `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
-| `timeout` | The `SnapshotJob` is not `Ready` within 10 minutes, for example because the node or agent is unresponsive. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
+    [*] --> Running
+    Running --> Accepted: POST /stop (202)
+    Accepted --> Job: SnapshotJob created
+    Job --> JobFailed: not Ready within 10 minutes
+    JobFailed --> PauseFailed: phase set to Running
+    PauseFailed --> Notified: sync within 15 s
+    Notified --> Cleared: after 24 h or next request
+    Cleared --> [*]
+```
 
 ##### How the Failure Reaches the User
 
