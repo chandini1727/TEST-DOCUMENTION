@@ -400,6 +400,50 @@ stateDiagram-v2
 | `Running` | The files are restored and the workload runs. Compute is charged and the snapshot is deleted. | `status: Running`, `reason: null` |
 | `Running` (restore failed) | The snapshot could not be restored. A fresh pod runs with the persistent volume attached. | `status: Running` with `reason` stating that the saved files could not be restored. See [Resume Fallback](#resume-fallback). |
 
+##### Pause Error State Diagram
+
+While the AIRuntime is `Stopping`, the pause runs in four stages. Each stage can fail with
+one error; every error returns the AIRuntime to `Running` on the same GPU and notifies the
+user. The `timeout` error applies to the whole pause and is shown on the first stage, where
+an unresponsive node or agent leaves the job unclaimed.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "Stopping (snapshot job created)" as Job
+    state "Stopping (capture)" as Capture
+    state "Stopping (verify)" as Verify
+    state "Stopping (upload)" as Upload
+    state "Running (pause failed)" as Failed
+    state "Running (user notified)" as Notified
+
+    [*] --> Job: POST /stop (202)
+    Job --> Capture: agent claims the job
+    Capture --> Verify: fscheckpoint completed
+    Verify --> Upload: capture holds files
+    Upload --> Stopped: snapshot stored
+    Stopped --> [*]
+
+    Job --> Failed: timeout
+    Capture --> Failed: checkpoint_failed
+    Verify --> Failed: empty_capture
+    Upload --> Failed: store_failed
+
+    Failed --> Notified: within 15 s, reason set and email sent
+    Notified --> Running: after 24 h or next stop, start or delete
+    Running --> [*]
+```
+
+| State | Meaning | Shown to the user |
+|---|---|---|
+| `Stopping` (snapshot job created) | `airuntime-operator` has created the `SnapshotJob`; the agent on the node has not yet claimed it. | `status: Stopping` |
+| `Stopping` (capture) | `runsc fscheckpoint` saves the filesystem to the node. The workload keeps running. | `status: Stopping` |
+| `Stopping` (verify) | The capture is checked to hold at least one file. | `status: Stopping` |
+| `Stopping` (upload) | The capture is compressed and uploaded to S3, with retries. | `status: Stopping` |
+| `Running` (pause failed) | The `SnapshotJob` is `Failed`. The partial capture is removed, the pod and GPU are kept, and the error is recorded in `airuntime_snapshots.failure_reason`. | `status: Running`; compute charges continue. |
+| `Running` (user notified) | `airuntime-service` has picked up the failure on its next sync. | The failure message in `reason`, shown in the console as a warning banner; an email "GPU AI Instance Pause Failed" to the organization owners; an audit log entry. |
+| `Running` | The message has expired or a new request was accepted. | `status: Running`, `reason: null` |
+
 ##### Pause Failure Messages
 
 Every failure is reported on the `SnapshotJob`, which has a 10-minute deadline. The user
