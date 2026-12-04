@@ -334,10 +334,15 @@ the existing error body:
 }
 ```
 
-The console shows `message` to the user as an error notification on the stop action, and
-the AIRuntime keeps its current status. The error is not stored: it is shown only in the
-response to that request, `reason` is not set and no email is sent. These are the existing
-stop errors; pause adds none.
+A rejected request is reported only to the caller that made it:
+
+- **Response:** the user receives the error code and message in the response to
+  `POST /stop`, and the console displays the message.
+- **AIRuntime:** no pause starts. The AIRuntime keeps its status and keeps running.
+- **No notification:** `reason` is not set and no email is sent, because the user already
+  sees the error in the response.
+
+These are the existing stop errors; pause and resume adds none.
 
 | HTTP Status | Error Code | When it occurs | Message shown to the user |
 |---|---|---|---|
