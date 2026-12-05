@@ -76,17 +76,13 @@ For a runtime to support pause and resume, it must meet the following requiremen
 3. **Supported Billing Plans:** The existing stop rules apply to pause: only On-Demand
    runtimes can be paused. GPU compute billing freezes to **$0.00** upon pause, and the GPU
    is released to the shared pool.
-4. **RootFS size cap (10 GiB):**
-
-   - **Limit:** 10 GiB (`ROOTFS_SNAPSHOT_LIMIT_GB`), instead of the usual 50 GiB.
-   - **Why:** the whole RootFS is saved on pause, so it must stay small enough to upload
-     within the pause timeout.
-   - **Large files:** models and datasets go on the persistent volume, which is not saved
-     and has no such limit.
-   - **How:** `airuntime-operator` enforces the limit through the pod annotation
-     `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"`.
-   - **At the limit:** writes fail with `no space left on device`; the AIRuntime keeps
-     running.
+4. **RootFS size cap (10 GiB):** The RootFS of an AIRuntime with pause and resume enabled
+   is limited to 10 GiB (`ROOTFS_SNAPSHOT_LIMIT_GB`), instead of the usual 50 GiB. The
+   whole RootFS is saved on pause, so it must stay small enough to upload within the pause
+   timeout. Models, datasets and other large files go on the persistent volume, which is
+   not saved and has no such limit. `airuntime-operator` enforces the limit through the pod
+   annotation `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"`. When the limit is
+   reached, writes fail with `no space left on device`, and the AIRuntime keeps running.
 
 ---
 
@@ -266,7 +262,7 @@ flowchart LR
         subgraph Node["GPU Node"]
             direction TB
             AG["sr-operator"]
-            C6["check RootFS size and<br/>scratch disk free space"]
+            C6["check scratch disk<br/>free space"]
             C7["runsc fscheckpoint<br/>(RootFS to node disk,<br/>workload keeps running)"]
             C8["verify capture is not empty"]
             AG -->|"7"| C6
@@ -371,7 +367,7 @@ These are the existing stop errors; pause and resume adds none.
 
 ##### Pause Failures (Asynchronous)
 
-A pause can fail at six points after `POST /stop` is accepted. The capture runs with
+A pause can fail at five points after `POST /stop` is accepted. The capture runs with
 `--leave-running`, so the workload is never suspended and every failure returns the
 AIRuntime to `Running` on the same pod and GPU.
 
@@ -382,7 +378,6 @@ flowchart LR
     A --> K["Pre-capture checks"] --> B["Filesystem capture"] --> C["Verify capture"] --> D["Upload to S3"] --> E["Snapshot ready"] --> G["Delete pod and GPU claim"] --> H(["Stopped"])
 
     A -->|timeout, 10 minutes| F["Pause failed<br/>SnapshotJob Failed"]
-    K -->|rootfs_too_large| F
     K -->|scratch_disk_full| F
     B -->|checkpoint_failed| F
     C -->|empty_capture| F
@@ -394,19 +389,18 @@ flowchart LR
     classDef fail fill:#fdecea,stroke:#c62828
     class H ok
     class F,F1,F2,F3,F4,F5 fail
-    linkStyle 8,9,10,11,12,13 stroke:#c62828,color:#c62828
+    linkStyle 8,9,10,11,12 stroke:#c62828,color:#c62828
 ```
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
-| `rootfs_too_large` | Before the capture, `sr-agent` finds that the RootFS changes are larger than the cap (`MAX_FS_CAPTURE_BYTES`, equal to the 10 GiB RootFS cap). This can happen only to an AIRuntime created before the cap. Nothing is written to the node disk. | Pause failed: the instance's files are too large to save. Move large files to the persistent volume and try pausing again. The instance is still running and compute charges continue. |
 | `scratch_disk_full` | Before the capture, `sr-agent` finds that the free space on the node's scratch disk (`/var/lib/neev-checkpoint-scratch`, read with `statfs`) is less than the RootFS size plus a reserve (`MIN_SCRATCH_FREE_BYTES`, 10 GiB). The capture is not started, so the node disk is never filled for other workloads. | Pause failed: the instance could not be paused right now. The instance is still running and compute charges continue. Try pausing again later. |
 | `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes—either because `sr-agent` on the GPU node did not pick up the job, or because capturing, compressing, or uploading the RootFS took longer than 10 minutes. `airuntime-operator` stops waiting and marks the job `Failed`. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
 | `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `empty_capture` | `runsc fscheckpoint` completes, but the capture holds no file. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
 
-For all six failures:
+For all five failures:
 
 1. The `SnapshotJob` is marked `Failed` with the error code.
 2. The partial capture is deleted.
@@ -1001,7 +995,7 @@ CREATE TABLE airuntime_snapshots (
     name VARCHAR(255) NOT NULL,
     snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
-    failure_reason VARCHAR(64),           -- pause: rootfs_too_large, scratch_disk_full, checkpoint_failed, empty_capture, store_failed, timeout; resume: snapshot_unsupported, download_failed, checksum_mismatch, restore_failed, restore_timeout, snapshot_incompatible
+    failure_reason VARCHAR(64),           -- pause: scratch_disk_full, checkpoint_failed, empty_capture, store_failed, timeout; resume: snapshot_unsupported, download_failed, checksum_mismatch, restore_failed, restore_timeout, snapshot_incompatible
     storage_uri TEXT,                     -- set when ready
     size_bytes BIGINT,                    -- set when ready
     sha256 TEXT,                          -- set when ready
@@ -1073,7 +1067,7 @@ region and snapshot ID in the metadata. No entry is written by hand to `audit-se
 |---|---|---|---|
 | `POST /stop` accepted | `GPU Stopped` (existing) | Stopped GPU instance (`<name>`) | Caller |
 | Pause completed: snapshot `ready`, pod deleted, `Stopped` | `GPU Paused` (new) | GPU instance (`<name>`) paused; its files were saved (`<size>` GB) | `requested_by` |
-| Pause failed (any of the six [pause failures](#pause-and-resume-states-and-failure-handling)) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. | `requested_by` |
+| Pause failed (any of the five [pause failures](#pause-and-resume-states-and-failure-handling)) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. | `requested_by` |
 | `POST /start` accepted | `GPU Started` (existing) | Started GPU instance (`<name>`) | Caller |
 | Resume completed: snapshot restored, `Running` | `GPU Resumed` (new) | GPU instance (`<name>`) resumed from its snapshot | `resumed_by` |
 | Snapshot unavailable: `snapshot_unsupported` or `snapshot_incompatible` | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It started fresh with its persistent volume. | `resumed_by` |
