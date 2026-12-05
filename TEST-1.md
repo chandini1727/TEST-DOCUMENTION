@@ -695,75 +695,149 @@ No new endpoints. Pause and resume reuse the existing lifecycle APIs:
 
 | Operation | Method | Endpoint | Change |
 |---|---|---|---|
-| Create | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes` | New optional `pauseResumeEnabled` request field (default `false`). |
-| Get / List | `GET` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes[/{airuntime_id}]` | `pauseResumeEnabled` returned in the response. |
 | Pause (Stop) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/stop` | No request or response change. Pauses (snapshot, then delete pod) when `pauseResumeEnabled = true`; otherwise the existing stop behaviour applies. |
 | Resume (Start) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start` | No request or response change. Resumes from the snapshot when `pauseResumeEnabled = true`; otherwise the existing start behaviour applies. |
 
-The stop and start descriptions in `openapi.yaml` are updated to say that they pause and
-resume an AIRuntime with `pauseResumeEnabled = true`. The existing statuses are used: pause
-moves the AIRuntime from `Stopping` to `Stopped`, and resume moves it from `Pending` and
-`Deploying` to `Running`. No new statuses are added.
+## 1. Pause AIRuntime (`/stop`)
 
-## 1. Create AIRuntime
-
-Pause and resume is enabled per AIRuntime when it is created, through a new optional field
-on the existing create API. No other create parameters change.
-
-**Endpoint**
+When `pauseResumeEnabled = true`, the existing stop API pauses the AIRuntime: the filesystem
+is saved to S3, then the pod is deleted and the GPU is released. When it is `false`, the
+existing stop behaviour applies.
 
 ```http
-POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes
+POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/stop
 ```
-
-**New Request Field**
-
-| Field | Type | Required | Default | Description |
-|---|---|---|---|---|
-| `pauseResumeEnabled` | boolean | No | `false` | Enables pause and resume for the AIRuntime. When `true`, installed packages, tools and settings are preserved across pause and resume. When `false`, stop and start preserve only the persistent volume. Memory is not preserved in either case. Cannot be changed after creation. |
-
-**Behaviour**
-
-| `pauseResumeEnabled` | Container runtime | Stop endpoint | Start endpoint |
-|---|---|---|---|
-| `true` | gVisor (`runsc`) | Pauses the AIRuntime: the filesystem is saved, then the GPU is released. | Resumes the AIRuntime: the filesystem is restored and the persistent volume is attached. |
-| `false` | `runc` | Stops the AIRuntime, as today. | Starts the AIRuntime, as today, with the persistent volume attached. |
-
-- The value is stored with the AIRuntime and returned in every AIRuntime response.
-- AIRuntimes with pause and resume enabled are placed only on GPU nodes that support gVisor.
-- The value is immutable: an existing AIRuntime cannot switch between `runsc` and `runc`.
 
 **Request**
 
-```json
-{
-  "name": "my-vllm-runtime",
-  "region": "as-south-1",
-  "templateID": "tpl-vllm",
-  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
-  "gpuCount": 1,
-  "planId": "gpu-rtx5090-on-demand",
-  "storage": { "...": "..." },
-  "pauseResumeEnabled": true
-}
-```
+Unchanged; there is no request body.
 
-**Response `(201 Created)`**
+**Immediate Response `(202 Accepted)`**
 
-Unchanged, with the new field included:
+Unchanged. The filesystem snapshot runs in the background:
 
 ```json
 {
   "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
   "name": "my-vllm-runtime",
   "region": "as-south-1",
+  "project": "prj-7f3k2m9q",
   "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference Server",
   "gpuConfigID": "gpu-cfg-rtx5090-32gb",
   "planId": "gpu-rtx5090-on-demand",
   "gpuCount": 1,
   "pauseResumeEnabled": true,
-  "status": "Pending",
+  "status": "Stopping",
+  "reason": null,
   ...
+}
+```
+
+**Once Pause Completes `(GET .../airuntimes/{id} -> 200 OK)`**
+
+After the filesystem snapshot is uploaded to S3, the pod is deleted and the GPU is freed:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "pauseResumeEnabled": true,
+  "status": "Stopped",
+  "reason": null,
+  ...
+}
+```
+
+**When the Pause Fails `(GET .../airuntimes/{id} -> 200 OK)`**
+
+The AIRuntime returns to `Running` on the same pod and GPU, and `reason` says why for 1 hour
+(see [Pause Failures (Asynchronous)](#pause-failures-asynchronous)):
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "pauseResumeEnabled": true,
+  "status": "Running",
+  "reason": "Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again.",
+  ...
+}
+```
+
+**Error Responses**
+
+Unchanged from today's stop API (see [Validation Errors (Synchronous)](#validation-errors-synchronous)):
+
+| HTTP Status | Error Code | Description |
+|---|---|---|
+| `400` | `invalid_status` | The AIRuntime is in a status that cannot be stopped. |
+| `400` | `invalid_request` | The AIRuntime is on a reserved plan. |
+| `404` | `not_found` | The AIRuntime does not exist in the project. |
+| `500` | `internal_server_error` | The plan check, database update or CR patch fails. |
+
+## 2. Resume AIRuntime (`/start`)
+
+When `pauseResumeEnabled = true`, the existing start API resumes the AIRuntime: a GPU is
+reserved, the filesystem is restored from S3 and the persistent volume is attached. When it
+is `false`, the existing start behaviour applies.
+
+```http
+POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start
+```
+
+**Request**
+
+Unchanged; there is no request body.
+
+**Immediate Response `(202 Accepted)`**
+
+Unchanged. Returned after a GPU is reserved and the `AIRuntime` CR is patched:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "pauseResumeEnabled": true,
+  "status": "Pending",
+  "reason": null,
+  ...
+}
+```
+
+**Once Resume Completes `(GET .../airuntimes/{id} -> 200 OK)`**
+
+After the filesystem is restored, the container starts on the new GPU and passes its
+readiness check:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "project": "prj-7f3k2m9q",
+  "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference Server",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
+  "gpuCount": 1,
+  "pauseResumeEnabled": true,
+  "status": "Running",
+  "reason": null,
+  "ports": [
+    {
+      "port": 8000,
+      "protocol": "TCP",
+      "exposureType": "Public"
+    }
+  ],
+  "storage": {
+    "type": "persistent-network",
+    "capacityGb": 100,
+    "volumeId": "vol-cephfs-7f3k2m9q"
+  },
+  "createdAt": "2026-11-20T10:30:00Z",
+  "updatedAt": "2026-11-30T08:55:28Z"
 }
 ```
 
