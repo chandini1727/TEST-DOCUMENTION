@@ -159,34 +159,41 @@ in RAM and the model loads faster. Until a model is loaded, the program reads no
 cached files into RAM at resume, because that would waste RAM if the user does not load a
 model.
 
-Step by step:
+**How a model loads with the program.** Example: a 40 GB model in 10 shards of 4 GB each.
 
-1. **Idle watcher.** The program runs in the background in every AIRuntime pod
-   that has a PVC (`NEEV_WORKSPACE_DIR`). Every 2 s it checks the running processes in the
-   container. While no model is loaded it reads nothing from storage and uses no memory for
-   cache.
-2. **Load detection.** When a process starts reading a model file stored on the PVC, the
-   watcher notices it and finds all the other files that belong to the same model.
-3. **Parallel stream read.** It reads the model's files from the PVC into RAM across
-   **multiple parallel streams**, so they are already in memory when they are loaded.
-4. **Read only a little ahead.** The program does not read the whole model into RAM. It
-   stays at most **8 GB** ahead: while shard 1 is being loaded, the program
-   reads the next shards into RAM until 8 GB is waiting there. Each time a shard finishes
-   loading, its RAM is freed and the program reads the next shard.
-5. **Memory safety.** Loading the model itself needs free memory. The program always
-   leaves at least **4 GB** of the container's memory free for it. If free memory
-   drops below 4 GB, the program stops reading and continues when memory is free again. So
-   it never causes an OOM kill, and models of any size, even larger than RAM, load faster.
+1. The user starts loading the model, for example with `vllm serve`.
+2. Shard 1 is opened on the PVC.
+3. The program, which checks open files every 2 seconds, sees shard 1 and finds the other
+   shards of the same model (shards 2 to 10).
+4. While shard 1 is being loaded, the program reads shards 2 and 3 from the PVC into RAM
+   across parallel streams. This is **8 GB**, the most it reads ahead.
+5. Shard 1 finishes loading onto the GPU.
+6. Shard 2 is opened. It is already in RAM, so it is read from memory instead of the PVC.
+7. The program frees shard 2 from RAM and reads shard 4.
+8. Shard 3 is opened, also from RAM. The program frees it and reads shard 5.
+9. This repeats until shard 10. The model is loaded and the program goes idle.
 
-   Example: a 40 GB model in 10 shards of 4 GB each.
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
+flowchart LR
+    A["User starts<br/>loading the model"] --> B["Shard 1 opened<br/>on the PVC"]
+    B --> C["Program sees it and<br/>finds shards 2 to 10"]
+    C --> D["Program reads shards 2, 3<br/>into RAM (8 GB)"]
+    D --> E["Shard 2 opened:<br/>already in RAM"]
+    E --> F["Program frees shard 2,<br/>reads shard 4"]
+    F --> G["Repeats until<br/>shard 10"]
+    G --> H(["Model loaded,<br/>program idle"])
+```
 
-   | Being loaded | In RAM, read ahead by the program |
-   |---|---|
-   | Shard 1 | Shards 2 and 3 (8 GB) |
-   | Shard 2 | Shards 3 and 4 (8 GB) |
-   | Shard 3 | Shards 4 and 5 (8 GB) |
-   | ... | ... |
-   | Shard 10 | Nothing left to read |
+**Memory limits:**
+
+- **8 GB read-ahead:** the program never holds more than 8 GB of upcoming shards in RAM,
+  so models of any size, even larger than RAM, load faster.
+- **4 GB always free:** loading the model needs memory too, so the program always leaves
+  at least 4 GB of the container's memory free. If free memory drops below 4 GB, it stops
+  reading and the next shard is read from the PVC as usual. It never causes an OOM kill.
+- **Idle when not used:** until a model starts loading, the program reads nothing and uses
+  no memory.
 
 ---
 
