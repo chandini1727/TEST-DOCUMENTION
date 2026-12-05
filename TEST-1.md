@@ -656,10 +656,11 @@ These are the existing start errors; pause and resume adds none.
 The snapshot is not checked here, so it never causes a validation error. Snapshot problems
 are handled after `202`, as below.
 
-##### Snapshot Not Used (Decided at Start)
+##### Snapshot Unavailable (Synchronous)
 
-While `POST /start` is handled, `airuntime-service` decides whether a snapshot can be used.
-These cases are not errors: the request is accepted with `202` and a fresh pod is created.
+When the user sends `POST /start`, `airuntime-service` first looks for a snapshot it can
+restore. In the two cases below there is none. The request is not rejected: it is accepted
+with `202`, and the AIRuntime starts with a fresh pod and its persistent volume.
 
 | Case | What happens | Shown to the user |
 |---|---|---|
@@ -737,10 +738,75 @@ No new endpoints. Pause and resume reuse the existing lifecycle APIs:
 
 | Operation | Method | Endpoint | Change |
 |---|---|---|---|
+| Create | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes` | New optional `pauseResumeEnabled` request field (default `false`). |
 | Pause (Stop) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/stop` | No request or response change. Pauses (snapshot, then delete pod) when `pauseResumeEnabled = true`; otherwise the existing stop behaviour applies. |
 | Resume (Start) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start` | No request or response change. Resumes from the snapshot when `pauseResumeEnabled = true`; otherwise the existing start behaviour applies. |
 
-## 1. Pause AIRuntime (`/stop`)
+## 1. Create AIRuntime
+
+Pause and resume is enabled per AIRuntime when it is created, through a new optional field
+on the existing create API. No other create parameters change.
+
+```http
+POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes
+```
+
+**New Request Field**
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `pauseResumeEnabled` | boolean | No | `false` | Enables pause and resume for the AIRuntime. When `true`, installed packages, tools and settings are preserved across pause and resume. When `false`, stop and start preserve only the persistent volume. Memory is not preserved in either case. Cannot be changed after creation. |
+
+**Behaviour**
+
+| `pauseResumeEnabled` | Container runtime | Stop endpoint | Start endpoint |
+|---|---|---|---|
+| `true` | gVisor (`runsc`) | Pauses the AIRuntime: the filesystem is saved, then the GPU is released. | Resumes the AIRuntime: the filesystem is restored and the persistent volume is attached. |
+| `false` | `runc` | Stops the AIRuntime, as today. | Starts the AIRuntime, as today, with the persistent volume attached. |
+
+- The value is stored with the AIRuntime and returned in every AIRuntime response.
+- AIRuntimes with pause and resume enabled are placed only on GPU nodes that support gVisor.
+- The value is immutable: an existing AIRuntime cannot switch between `runsc` and `runc`.
+
+**Request**
+
+```json
+{
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "templateID": "tpl-vllm",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "gpuCount": 1,
+  "planId": "gpu-rtx5090-on-demand",
+  "storage": { "...": "..." },
+  "pauseResumeEnabled": true
+}
+```
+
+**Response `(201 Created)`**
+
+Unchanged, with the new field included:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "templateID": "tpl-vllm",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
+  "gpuCount": 1,
+  "pauseResumeEnabled": true,
+  "status": "Pending",
+  ...
+}
+```
+
+**Error Responses**
+
+Unchanged from today's create API.
+
+## 2. Pause AIRuntime (`/stop`)
 
 When `pauseResumeEnabled = true`, the existing stop API pauses the AIRuntime: the filesystem
 is saved to S3, then the pod is deleted and the GPU is released. When it is `false`, the
@@ -749,10 +815,6 @@ existing stop behaviour applies.
 ```http
 POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/stop
 ```
-
-**Request**
-
-Unchanged; there is no request body.
 
 **Immediate Response `(202 Accepted)`**
 
@@ -818,7 +880,7 @@ Unchanged from today's stop API (see [Validation Errors (Synchronous)](#validati
 | `404` | `not_found` | The AIRuntime does not exist in the project. |
 | `500` | `internal_server_error` | The plan check, database update or CR patch fails. |
 
-## 2. Resume AIRuntime (`/start`)
+## 3. Resume AIRuntime (`/start`)
 
 When `pauseResumeEnabled = true`, the existing start API resumes the AIRuntime: a GPU is
 reserved, the filesystem is restored from S3 and the persistent volume is attached. When it
@@ -827,10 +889,6 @@ is `false`, the existing start behaviour applies.
 ```http
 POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start
 ```
-
-**Request**
-
-Unchanged; there is no request body.
 
 **Immediate Response `(202 Accepted)`**
 
