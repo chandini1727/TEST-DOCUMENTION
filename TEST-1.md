@@ -21,7 +21,7 @@ Pause and resume is an option the user enables when creating the AIRuntime. When
 - Keep stop and start behaviour unchanged for AIRuntimes without pause and resume.
 - Release the GPU and stop compute billing while paused.
 - Support all GPU templates with a single pause and resume flow.
-- **Resume fallback:** If snapshot restoration is not possible, start a fresh pod with the PVC attached to retain the user's persistent data.
+- **Check before resume:** Verify that the snapshot can be restored before any GPU is reserved. If it cannot, tell the user in the response and start a fresh pod with the persistent volume only when the user asks for it.
 
 ## Future Goals
 
@@ -468,14 +468,15 @@ created:
 - **Pause and resume disabled (`runc`):** The existing start behaviour applies. A new pod
   is created with the persistent volume attached.
 - **Pause and resume enabled (`runsc`):** The AIRuntime is resumed. Its filesystem is
-  restored from S3 and the persistent volume is attached, following the steps below. If no
-  snapshot is available (for example, after the AIRuntime was killed), a new pod is created
-  with the persistent volume attached.
+  restored from S3 and the persistent volume is attached, following the steps below. The
+  snapshot is checked first; if it cannot be restored, the request is rejected and the user
+  decides whether to start fresh (see [Resume Checks and Failures](#resume-checks-and-failures)).
 
 1. **User Request & Data Lookup (`airuntime-service`):**
-   - **From API request:** User calls `POST /start` with `org_id`, `project_id`, and `airuntime_id` in the path (nothing in request body).
+   - **From API request:** User calls `POST /start` with `org_id`, `project_id`, and `airuntime_id` in the path, and an optional `startFresh` in the body.
    - **From `airuntimes` table:** Checks permissions and the existing start rules (`Stopped` or `Killed`), then reads `region`, `plan_id`, `gpu_config_id`, `gpu_count`, `template_id`, `persistent_volume_name`, and `pause_resume_enabled`.
    - **From `airuntime_snapshots` table** (only when `pause_resume_enabled = true`): Reads the `ready` snapshot row for `airuntime_id` to get `id` (`snapshot_id`), `storage_uri`, `sha256`, `size_bytes`, and `snapshot_type`.
+   - **Pre-resume checks:** Runs the checks in [Resume Checks and Failures](#resume-checks-and-failures). If any check fails and `startFresh` is not set, returns `400 snapshot_unavailable` and stops here: nothing is reserved or changed.
 
 2. **Billing & GPU Reservation (`airuntime-service`):**
    Unchanged from today's start: validates the active plan and funds with `billing-service`,
@@ -590,43 +591,79 @@ flowchart LR
     AS -->|"16. delete snapshot record"| DB
 ```
 
-#### Resume Fallback
+#### Resume Checks and Failures
 
-Resume never leaves the AIRuntime stuck on a snapshot that cannot be used. If the snapshot
-is missing, fails its sha256 check or cannot be restored, resume falls back to a fresh
-`runsc` pod with the existing persistent volume attached, the same result as a `runc` start.
+Resume never starts a fresh pod on its own. Before anything is reserved, `airuntime-service`
+checks that the snapshot can be restored. If it cannot, the user is told in the response
+to `POST /start` and decides whether to start the AIRuntime fresh.
 
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
 flowchart LR
-    S0(["Stopped"]) -->|POST /start| P["Pending<br/>GPU reserved"] --> D["Deploying"] --> D1["Download snapshot<br/>from S3"] --> D2["Verify sha256"] --> D3["Restore RootFS"] --> D4["Container ready"] --> R(["Running<br/>files restored"])
+    S0(["Stopped"]) -->|POST /start| C["Pre-resume checks<br/>(synchronous)"]
+    C -->|all checks pass| P["Pending<br/>GPU reserved, 202"] --> D["Deploying<br/>download, verify sha256,<br/>restore RootFS"] --> R(["Running<br/>files restored"])
 
-    D1 -->|snapshot missing| FB["Resume fallback"]
-    D2 -->|checksum mismatch| FB
-    D3 -->|restore failed| FB
+    C -->|a check fails| E["400 snapshot_unavailable<br/>status stays Stopped<br/>no GPU reserved"]
+    E -->|user resends with<br/>startFresh = true| FP["Pending<br/>fresh runsc pod,<br/>persistent volume attached"] --> FR(["Running<br/>fresh environment"])
 
-    FB --> FB1["Create fresh runsc pod"] --> FB2["Attach existing PVC"] --> FB3["Set reason and<br/>email the user"] --> R2(["Running<br/>fresh environment"])
+    D -->|restore_failed| L["Pod deleted, GPU released<br/>snapshot kept"] --> LS(["Stopped<br/>reason set, user emailed"])
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
+    classDef warn fill:#fff8e1,stroke:#f9a825
     class R ok
-    class FB,FB1,FB2,FB3,R2 fail
-    linkStyle 7,8,9 stroke:#c62828,color:#c62828
+    class E,L,LS fail
+    class FP,FR warn
+    linkStyle 4,7 stroke:#c62828,color:#c62828
 ```
 
-| Failure | When it occurs | Message shown to the user |
+##### Pre-Resume Checks (Synchronous)
+
+The checks run while `POST /start` is handled, before billing, GPU reservation or any CR
+change:
+
+| Check | How it is checked | Fails when |
 |---|---|---|
-| Snapshot missing | The snapshot is not found in S3. | Resumed without saved files: the instance's saved files could not be restored, so it started fresh with its persistent volume. Reinstall any packages or tools you need. |
-| Checksum mismatch | The downloaded snapshot does not match its recorded sha256. | Same message as above. |
-| Restore failed | The RootFS cannot be restored into the new pod. | Same message as above. |
+| Snapshot exists | A `ready` record exists in `airuntime_snapshots` for the AIRuntime. | No snapshot was taken, for example the AIRuntime was killed before it was ever paused, or the last pause failed. |
+| Snapshot is stored | A `HEAD` request on `storage_uri` in S3 returns the object, with a size equal to `size_bytes`. | The object is missing or its size differs. |
+| Snapshot is intact | The SHA-256 checksum S3 stored at upload equals the recorded `sha256`. | The checksums differ. |
+| Snapshot can be restored | `snapshot_type` is supported and a GPU node in the region supports `runsc` restore. | The snapshot type is not supported or no node can restore it. |
 
-For all three failures:
+If a check fails, the response is:
 
-1. A fresh `runsc` pod is created on the reserved GPU and the existing persistent volume is attached.
-2. Data on the persistent volume is kept; packages, tools and settings installed in the RootFS are not.
-3. The AIRuntime reaches `Running`, and compute charges start.
-4. The snapshot record's `failure_reason` is set to `resume_failed`.
-5. The message is set in `reason`, an email is sent to the user who requested the resume, and the message is cleared after 1 hour.
+```json
+{
+  "code": "snapshot_unavailable",
+  "message": "The saved files of this GPU Instance cannot be restored. To start it with only its persistent volume, send the request again with startFresh set to true. Installed packages, tools and settings will not be kept."
+}
+```
+
+- The AIRuntime stays `Stopped`, no GPU is reserved and nothing is charged.
+- The snapshot is kept, so a check that failed for a temporary reason can be retried.
+- Like other validation errors, the error is shown only in the response; no email is sent.
+
+##### Starting Fresh
+
+When the user sends `POST /start` with `"startFresh": true`, the checks are skipped. A fresh
+`runsc` pod is created on the reserved GPU with the existing persistent volume attached.
+Data on the persistent volume is kept; packages, tools and settings installed in the RootFS
+are not. The snapshot is deleted once the AIRuntime reaches `Running`.
+
+##### Restore Failures (Asynchronous)
+
+The checks cannot rule out every failure: the download, the sha256 check on the node or the
+RootFS restore can still fail after `202`. In that case the AIRuntime is not started fresh
+automatically:
+
+1. The pod is deleted and the GPU is released; compute is not charged.
+2. The AIRuntime returns to `Stopped` and the snapshot is kept.
+3. The snapshot record's `failure_reason` is set to `restore_failed`.
+4. The message below is set in `reason` and an email is sent to the user who requested the resume. The message is cleared after 1 hour.
+5. The user can retry `POST /start`, or send it with `"startFresh": true`.
+
+Message shown to the user: "Resume failed: the instance's saved files could not be restored.
+The instance is stopped and its saved files are kept. Try resuming again, or start it fresh
+with only its persistent volume."
 
 ---
 
@@ -639,7 +676,7 @@ No new endpoints. Pause and resume reuse the existing lifecycle APIs:
 | Create | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes` | New optional `pauseResumeEnabled` request field (default `false`). |
 | Get / List | `GET` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes[/{airuntime_id}]` | `pauseResumeEnabled` returned in the response. |
 | Pause (Stop) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/stop` | No request or response change. Pauses (snapshot, then delete pod) when `pauseResumeEnabled = true`; otherwise the existing stop behaviour applies. |
-| Resume (Start) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start` | No request or response change. Resumes from the snapshot when `pauseResumeEnabled = true`; otherwise the existing start behaviour applies. |
+| Resume (Start) | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start` | New optional `startFresh` request field and `400 snapshot_unavailable` error. Resumes from the snapshot when `pauseResumeEnabled = true`; otherwise the existing start behaviour applies. |
 
 The stop and start descriptions in `openapi.yaml` are updated to say that they pause and
 resume an AIRuntime with `pauseResumeEnabled = true`. The existing statuses are used: pause
@@ -781,6 +818,18 @@ Error responses are those of today's stop API, listed in
 POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/start
 ```
 
+**New Request Field**
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `startFresh` | boolean | No | `false` | Starts the AIRuntime with only its persistent volume, without restoring the snapshot. Used after a `snapshot_unavailable` error or a failed restore. Ignored when `pauseResumeEnabled = false`. |
+
+```json
+{
+  "startFresh": true
+}
+```
+
 **Immediate Response `(202 Accepted)`**
 
 Unchanged. Returned after a GPU is reserved and the `AIRuntime` CR is patched:
@@ -840,7 +889,13 @@ After the filesystem is restored, the container starts on the new GPU and passes
 }
 ```
 
-Error responses are those of today's start API.
+**Error Responses (new)**
+
+| HTTP Status | Error Code | Description |
+|---|---|---|
+| `400` | `snapshot_unavailable` | A pre-resume check failed and `startFresh` is not set. See [Resume Checks and Failures](#resume-checks-and-failures). |
+
+Other error responses are those of today's start API.
 
 ---
 
@@ -863,10 +918,11 @@ CREATE TABLE airuntime_snapshots (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     airuntime_id UUID NOT NULL REFERENCES airuntimes(id) ON DELETE CASCADE,
     requested_by UUID NOT NULL,           -- user who sent POST /stop
+    resumed_by UUID,                      -- user who sent POST /start, set on resume
     name VARCHAR(255) NOT NULL,
     snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
-    failure_reason VARCHAR(64),           -- checkpoint_failed, empty_capture, store_failed, timeout, resume_failed
+    failure_reason VARCHAR(64),           -- checkpoint_failed, empty_capture, store_failed, timeout, restore_failed
     storage_uri TEXT,                     -- set when ready
     size_bytes BIGINT,                    -- set when ready
     sha256 TEXT,                          -- set when ready
@@ -883,17 +939,18 @@ Both changes go in one schema migration named by the service's current conventio
 - **Snapshot type:** records whether the snapshot is `filesystem` (used in v1) or a future full CPU/GPU memory snapshot, so resume restores it with the matching mode.
 - **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, and `sha256` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
 - **Requested by:** the user who sent `POST /stop`, taken from the request context when the record is created. If the pause fails, `airuntime-service` looks up this user's email through `tenant-service` and sends the failure email to them.
+- **Resumed by:** the user who sent `POST /start`. If the restore fails, the failure email is sent to this user.
 - **Failure reason:** the error code of a failed pause is copied here from the `SnapshotJob`'s `status.failureReason` when `airuntime-service` syncs the failed job. The AIRuntime response carries only the error message in `reason`.
 
 **Example: how one snapshot record is filled** (values are illustrative)
 
-| Request / event | id | airuntime_id | requested_by | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | created_at | updated_at |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `POST /stop` (pause) accepted | `9f1c...` | `a1b2...` | `5e7d...` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
-| Pause succeeded | `9f1c...` | `a1b2...` | `5e7d...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `10:00:15` |
-| Pause failed (upload) | `9f1c...` | `a1b2...` | `5e7d...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
-| Resume failed | `9f1c...` | `a1b2...` | `5e7d...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:05:00` |
-| Resume succeeded | record deleted | | | | | | | | | | | |
+| Request / event | id | airuntime_id | requested_by | resumed_by | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | created_at | updated_at |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `POST /stop` (pause) accepted | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
+| Pause succeeded | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `10:00:15` |
+| Pause failed (upload) | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
+| Resume failed | `9f1c...` | `a1b2...` | `5e7d...` | `7c2a...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `restore_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:05:00` |
+| Resume succeeded | record deleted | | | | | | | | | | | | |
 
 A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
