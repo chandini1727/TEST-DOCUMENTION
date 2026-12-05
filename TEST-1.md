@@ -656,25 +656,35 @@ These are the existing start errors; pause and resume adds none.
 The snapshot is not checked here, so it never causes a validation error. Snapshot problems
 are handled after `202`, as below.
 
-##### Where Each Snapshot Failure Is Detected
+##### Snapshot Not Used (Decided at Start)
 
-| Error | Detected by | When | What happens |
+While `POST /start` is handled, `airuntime-service` decides whether a snapshot can be used.
+These cases are not errors: the request is accepted with `202` and a fresh pod is created.
+
+| Case | What happens | Shown to the user |
+|---|---|---|
+| No `ready` snapshot | The AIRuntime was `Killed` or `Preempted` without a pause, so nothing was saved. It starts fresh with its persistent volume. | Nothing; `reason` stays empty and no email is sent. |
+| `snapshot_unsupported` | The record's `snapshot_type` is not supported by this release. `spec.restore` is not set and it starts fresh with its persistent volume. | Steps 6 to 8 below apply: `reason`, email and audit entry. |
+
+##### Restore Failures (Asynchronous)
+
+A restore can fail at four points after `POST /start` is accepted with `202`, all while the
+AIRuntime is `Deploying`. The response has already been sent, so the user is told through
+`reason` and by email. The AIRuntime is never left stopped: it starts fresh on the same GPU.
+
+| Error | When it occurs | Detected by | Message shown to the user |
 |---|---|---|---|
-| No `ready` snapshot | `airuntime-service` | During `POST /start` | The AIRuntime was `Killed` or `Preempted` without a pause, so nothing was saved. Starts fresh. This is expected, so `reason` is not set and no email is sent. |
-| `snapshot_unsupported` | `airuntime-service` | During `POST /start` | The record's `snapshot_type` is not supported by this release. `spec.restore` is not set and the AIRuntime starts fresh. |
-| `download_failed` | Checkpoint CSI driver | `Deploying`, before the container starts | The S3 object is missing or cannot be downloaded. Kubelet retries the mount until the restore deadline. |
-| `checksum_mismatch` | Checkpoint CSI driver | `Deploying`, before the container starts | The downloaded file's `sha256` differs from the recorded `sha256`. |
-| `restore_failed` | `airuntime-operator` | `Deploying`, when the container starts | `runsc` rejects the RootFS image: the container waits in `StartError`, `RunContainerError` or `CrashLoopBackOff` while restoring, the same signal sandbox uses to detect a rejected restore. |
-| `restore_timeout` | `airuntime-operator` | `Deploying` | The restore pod is not `Ready` within 10 minutes of creation, for example when the download keeps failing. |
+| `download_failed` | The S3 object is missing or cannot be downloaded to the node. Kubelet keeps retrying the mount until the restore deadline. | Checkpoint CSI driver, before the container starts | Resume could not restore the saved files: they could not be downloaded. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
+| `checksum_mismatch` | The downloaded file's `sha256` differs from the recorded `sha256`, so the file is damaged. | Checkpoint CSI driver, before the container starts | Resume could not restore the saved files: they are damaged. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
+| `restore_failed` | `runsc` rejects the RootFS image. The container waits in `StartError`, `RunContainerError` or `CrashLoopBackOff` while restoring, the same signal sandbox uses to detect a rejected restore. | `airuntime-operator`, from the pod's container status | Resume could not restore the saved files. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
+| `restore_timeout` | The restore pod is not `Ready` within 10 minutes of creation, for example when the download keeps failing. | `airuntime-operator` | Resume could not restore the saved files in time. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
 
 The CSI driver returns its error code in the mount error, which kubelet records as a
 `FailedMount` event on the pod; `airuntime-operator` reads the code from that event.
 
-##### Falling Back to a Fresh Pod (Asynchronous)
+For all four failures:
 
-When the restore fails during `Deploying`:
-
-1. `airuntime-operator` records the failure on the CR, then deletes the restore pod:
+1. `airuntime-operator` detects the failure and records it on the `AIRuntime` CR:
 
    ```yaml
    status:
@@ -684,33 +694,36 @@ When the restore fails during `Deploying`:
        failureReason: checksum_mismatch
    ```
 
-2. It creates the pod again from the same CR on the same `nodeName` and GPU claim, without
-   the `fs-image-path` annotation and the `ckpt-gate` volume. The GPU stays reserved and the
-   persistent volume is attached. A `status.restore.result` of `Failed` for the same
-   `snapshotId` stops the operator from trying the restore again.
-3. The status stays `Deploying` and moves to `Running` when the fresh pod is `Ready`.
+2. `airuntime-operator` deletes the restore pod.
+3. `airuntime-operator` creates the pod again from the same CR, on the same `nodeName` and
+   GPU claim, without the `fs-image-path` annotation and the `ckpt-gate` volume. The GPU
+   stays reserved and the persistent volume is attached. Because `status.restore.result` is
+   `Failed` for this `snapshotId`, the restore is not tried again.
+4. The status stays `Deploying` and moves to `Running` when the fresh pod is `Ready`.
    Compute billing starts at `Running`, as on a normal start, so the failed attempt is not
    charged.
-4. On its next sync, `airuntime-service` sees the failure on the CR and:
-   - sets the snapshot record to `failed` with the error code in `failure_reason`, so the
-     snapshot is never restored again,
-   - deletes the snapshot object from S3,
-   - removes `spec.restore` from the CR,
-   - sets the message below in `reason` and emails the user who resumed (`resumed_by`),
-   - writes an audit entry "AIRuntime '<name>' could not be restored from its snapshot",
-     attributed to that user.
-5. `reason` is cleared 1 hour after it is set. If the fresh pod itself fails to start, the
-   existing start failure handling applies.
+5. On its next sync, `airuntime-service` sees the failure on the CR. It sets the snapshot
+   record to `failed` with the error code in `failure_reason`, deletes the snapshot object
+   from S3 and removes `spec.restore` from the CR. The snapshot is never restored again.
+6. `airuntime-service` sets the error message in `reason` and emails the user who resumed
+   (`resumed_by`).
+7. `airuntime-service` writes an audit entry "AIRuntime '<name>' could not be restored from
+   its snapshot", attributed to that user.
+8. The message is cleared from `reason` after 1 hour.
 
-For `snapshot_unsupported`, step 4 runs during `POST /start` instead, and steps 1 to 3 do not
-apply because no restore is attempted.
+If the fresh pod itself fails to start, the existing start failure handling applies.
 
-Message shown to the user, for every snapshot failure:
+The message is returned in the existing `reason` field, so `GET` and `List` show it with no
+API change, and the console reads it from there:
 
 ```json
 {
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "pauseResumeEnabled": true,
   "status": "Running",
-  "reason": "Your saved files could not be restored, so this GPU Instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again."
+  "reason": "Resume could not restore the saved files: they are damaged. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again.",
+  ...
 }
 ```
 
@@ -881,7 +894,7 @@ for 1 hour (see [Resume Failures](#resume-failures)):
   "name": "my-vllm-runtime",
   "pauseResumeEnabled": true,
   "status": "Running",
-  "reason": "Your saved files could not be restored, so this GPU Instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again.",
+  "reason": "Resume could not restore the saved files: they are damaged. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again.",
   ...
 }
 ```
