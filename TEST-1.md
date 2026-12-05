@@ -76,13 +76,13 @@ For a runtime to support pause and resume, it must meet the following requiremen
 3. **Supported Billing Plans:** The existing stop rules apply to pause: only On-Demand
    runtimes can be paused. GPU compute billing freezes to **$0.00** upon pause, and the GPU
    is released to the shared pool.
-4. **RootFS size cap (10 GiB):** The RootFS of an AIRuntime with pause and resume enabled
-   is limited to 10 GiB (`ROOTFS_SNAPSHOT_LIMIT_GB`), instead of the usual 50 GiB. The
-   whole RootFS is saved on pause, so it must stay small enough to upload within the pause
-   timeout. Models, datasets and other large files go on the persistent volume, which is
-   not saved and has no such limit. `airuntime-operator` enforces the limit through the pod
-   annotation `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"`. When the limit is
-   reached, writes fail with `no space left on device`, and the AIRuntime keeps running.
+4. **RootFS size cap (10 GB):** The RootFS of an AIRuntime with pause and resume enabled
+   is limited to 10 GB (`ROOTFS_SNAPSHOT_LIMIT_GB`). The whole RootFS is saved on pause,
+   so it must stay small enough to upload within the pause timeout. Models, datasets and
+   other large files go on the persistent volume, which is not saved and has no such limit.
+   `airuntime-operator` enforces the limit through the pod annotation
+   `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"`. When the limit is reached, writes
+   fail with `no space left on device`, and the AIRuntime keeps running.
 
 ---
 
@@ -105,13 +105,13 @@ and package caches. It is kept across pause and never copied into the snapshot, 
 snapshot stays small.
 
 Because models stay on CephFS, nothing is downloaded again on resume, but the model files
-must be read back from CephFS when the model is loaded. Frameworks read these files one
+must be read back from CephFS when the model is loaded. These files are read one
 after another over a single stream at about 55.5 MB/s, so a resumed runtime can take
 longer to load its model than a cold start that downloads it. To fix this, a small background
 program runs inside the runtime. When the user starts loading a
 model, it reads the model's files in parallel across multiple streams instead of one by one,
 increasing read throughput (**104.4–125.7 MB/s**). The files are then already in
-memory when the framework needs them, and the model loads faster than in a cold start. If the
+memory when they are needed, and the model loads faster than in a cold start. If the
 user does not load a model, the program stays idle and uses no memory.
 
 #### Part 1: Filesystem Capture (`runsc fscheckpoint`)
@@ -137,7 +137,7 @@ runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
 
 **Problem.** After a resume, the model files are already on the PVC, so the model does not
 have to be downloaded again. However, a large model is split into several shard files,
-and frameworks read them one at a time over a single CephFS connection. This reads at only
+and they are read one at a time over a single CephFS connection. This reads at only
 **55.5 MB/s**, so loading a model from the PVC can take longer than a cold start that
 downloads it from the internet.
 
@@ -152,9 +152,9 @@ container. It is independent of the container runtime, so AIRuntimes running und
 
 This program watches the processes running in the container: every 2 seconds it looks at
 which files each process has opened. On resume, when the user tries to load a model stored
-on the PVC, the framework opens the model's first file, and the program sees it. It then
+on the PVC, the model's first file is opened, and the program sees it. It then
 finds the other files of the same model and reads the next ones from the PVC into RAM across
-parallel streams, a few shards ahead of the framework, so the framework finds them already
+parallel streams, a few shards ahead of the shard being loaded, so they are already
 in RAM and the model loads faster. Until a model is loaded, the program reads nothing. It does not load all the
 cached files into RAM at resume, because that would waste RAM if the user does not load a
 model.
@@ -168,10 +168,25 @@ Step by step:
 2. **Load detection.** When a process starts reading a model file stored on the PVC, the
    watcher notices it and finds all the other files that belong to the same model.
 3. **Parallel stream read.** It reads the model's files from the PVC into RAM across
-   **multiple parallel streams**, so the framework finds them already in memory.
-4. Only the next shards are read into RAM, up to **8 GiB** ahead of the framework, always
-   keeping **4 GiB** of memory free for it. Reading pauses when memory is low, so it never
-   causes an OOM kill, and models of any size get the speed-up.
+   **multiple parallel streams**, so they are already in memory when they are loaded.
+4. **Read only a little ahead.** The program does not read the whole model into RAM. It
+   stays at most **8 GB** ahead: while shard 1 is being loaded, the program
+   reads the next shards into RAM until 8 GB is waiting there. Each time a shard finishes
+   loading, its RAM is freed and the program reads the next shard.
+5. **Memory safety.** Loading the model itself needs free memory. The program always
+   leaves at least **4 GB** of the container's memory free for it. If free memory
+   drops below 4 GB, the program stops reading and continues when memory is free again. So
+   it never causes an OOM kill, and models of any size, even larger than RAM, load faster.
+
+   Example: a 40 GB model in 10 shards of 4 GB each.
+
+   | Being loaded | In RAM, read ahead by the program |
+   |---|---|
+   | Shard 1 | Shards 2 and 3 (8 GB) |
+   | Shard 2 | Shards 3 and 4 (8 GB) |
+   | Shard 3 | Shards 4 and 5 (8 GB) |
+   | ... | ... |
+   | Shard 10 | Nothing left to read |
 
 ---
 
@@ -394,7 +409,7 @@ flowchart LR
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
-| `scratch_disk_full` | Before the capture, `sr-agent` finds that the free space on the node's scratch disk (`/var/lib/neev-checkpoint-scratch`, read with `statfs`) is less than the RootFS size plus a reserve (`MIN_SCRATCH_FREE_BYTES`, 10 GiB). The capture is not started, so the node disk is never filled for other workloads. | Pause failed: the instance could not be paused right now. The instance is still running and compute charges continue. Try pausing again later. |
+| `scratch_disk_full` | Before the capture, `sr-agent` finds that the node's scratch disk does not have enough free space for the RootFS plus a 10 GB reserve (`MIN_SCRATCH_FREE_BYTES`). The capture is skipped, so the node disk never fills up. | Pause failed: the instance could not be paused right now. The instance is still running and compute charges continue. Try pausing again later. |
 | `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes—either because `sr-agent` on the GPU node did not pick up the job, or because capturing, compressing, or uploading the RootFS took longer than 10 minutes. `airuntime-operator` stops waiting and marks the job `Failed`. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
 | `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `empty_capture` | `runsc fscheckpoint` completes, but the capture holds no file. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
@@ -545,7 +560,7 @@ created:
    - If `runsc` rejects the RootFS image, or the pod is not `Ready` within 10 minutes, the AIRuntime starts fresh (see [Resume Failures](#resume-failures)).
 
 8. **Model Reload (`model-prefetch`):**
-   - When a model loads from the PVC, `model-prefetch` reads the next shards across parallel streams into RAM, up to 8 GiB ahead of the framework.
+   - When a model loads from the PVC, `model-prefetch` reads the next shards across parallel streams into RAM, up to 8 GB ahead of the shard being loaded.
    - Otherwise, it stays idle with zero memory or storage usage.
 
 #### Resume Flow Diagram
@@ -778,7 +793,7 @@ POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes
 
 - The value is stored with the AIRuntime and returned in every AIRuntime response.
 - AIRuntimes with pause and resume enabled are placed only on GPU nodes that support gVisor.
-- AIRuntimes with pause and resume enabled have a 10 GiB RootFS; large files belong on the persistent volume.
+- AIRuntimes with pause and resume enabled have a 10 GB RootFS; large files belong on the persistent volume.
 - The value is immutable: an existing AIRuntime cannot switch between `runsc` and `runc`.
 
 **Request**
