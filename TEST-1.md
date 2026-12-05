@@ -419,7 +419,7 @@ For all five failures:
 2. The partial capture is deleted.
 3. The existing pod keeps running and the GPU stays allocated; compute is still charged.
 4. The AIRuntime status returns to `Running`.
-5. Once `airuntime-service` syncs the failure, the error message is set in `reason`, an email is sent to the user and a `GPU Pause Failed` audit entry is written (see [Audit Logging](#audit-logging)).
+5. Once `airuntime-service` syncs the failure, the error message is set in `reason`, an email is sent to the user and a `GPU Pause Failed` audit entry is written.
 6. The message is cleared from `reason` after 1 hour.
 
 The message is returned in the existing `reason` field of the AIRuntime response, so
@@ -500,7 +500,7 @@ created:
    - **From API request:** User calls `POST /start` with `org_id`, `project_id`, and `airuntime_id` in the path. The request body is unchanged.
    - **From `airuntimes` table:** Checks permissions and the existing start rules (`Stopped` or `Killed`), then reads `region`, `plan_id`, `gpu_config_id`, `gpu_count`, `template_id`, `persistent_volume_name`, and `pause_resume_enabled`.
    - **From `airuntime_snapshots` table** (only when `pause_resume_enabled = true`): Reads the `ready` snapshot row for `airuntime_id` to get `id` (`snapshot_id`), `storage_uri`, `sha256`, `size_bytes`, and `snapshot_type`.
-   - **Snapshot choice:** Uses the snapshot when a `ready` record exists and its `snapshot_type` is supported. Otherwise the AIRuntime starts fresh with its persistent volume (see [Resume Failures](#resume-failures)). The request is never rejected because of the snapshot.
+   - **Snapshot choice:** Uses the snapshot when a `ready` record exists and its `snapshot_type` is supported. Otherwise the AIRuntime starts fresh with its persistent volume. The request is never rejected because of the snapshot.
 
 2. **Billing & GPU Reservation (`airuntime-service`):**
    Unchanged from today's start: validates the active plan and funds with `billing-service`,
@@ -550,12 +550,12 @@ created:
    Schedules the restore pod onto the reserved GPU node (`nodeName`). Phase moves to `Deploying`.
 
 6. **CSI Snapshot Download:**
-   Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its `sha256`. If the download or the check fails, the driver refuses the mount, kubelet keeps retrying it, and the restore ends as `restore_timeout` (see [Resume Failures](#resume-failures)).
+   Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its `sha256`. If the download or the check fails, the driver refuses the mount, kubelet keeps retrying it, and the restore ends as `restore_timeout`.
 
 7. **Container Restore & Startup (`runsc`):**
    - `runsc` restores RootFS from `fs-image-path`, attaches the CephFS PVC, and starts the container fresh with `model-prefetch` in the background.
    - Once `Ready`, phase moves to `Running`, compute billing restarts, and the S3 snapshot and DB record are deleted.
-   - If `runsc` rejects the RootFS image, or the pod is not `Ready` within 10 minutes, the AIRuntime returns to `Stopped` (see [Resume Failures](#resume-failures)).
+   - If `runsc` rejects the RootFS image, or the pod is not `Ready` within 10 minutes, the AIRuntime returns to `Stopped`.
 
 8. **Model Reload (`model-prefetch`):**
    - When a model loads from the PVC, `model-prefetch` reads the next shards across parallel streams into RAM, up to 8 GB ahead of the shard being loaded.
@@ -623,9 +623,9 @@ email, and data on the persistent volume is always kept.
 
 | Failure | When | AIRuntime after the failure |
 |---|---|---|
-| [Validation error](#validation-errors-synchronous) | `POST /start` is rejected | Stays `Stopped`; the snapshot is kept |
-| [Snapshot unavailable](#snapshot-unavailable-synchronous) | `POST /start` finds no usable snapshot | Starts fresh with its persistent volume |
-| [Restore failure](#restore-failures-asynchronous) | The restore fails after `202` | Returns to `Stopped`; the GPU is released |
+| Validation error | `POST /start` is rejected | Stays `Stopped`; the snapshot is kept |
+| Snapshot unavailable | `POST /start` finds no usable snapshot | Starts fresh with its persistent volume |
+| Restore failure | The restore fails after `202` | Returns to `Stopped`; the GPU is released |
 
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
@@ -734,8 +734,7 @@ For both failures:
      `POST /start` starts fresh with its persistent volume.
 5. `airuntime-service` sets the error message in `reason` and emails the user who resumed
    (`resumed_by`).
-6. `airuntime-service` writes a `GPU Restore Failed` audit entry (see
-   [Audit Logging](#audit-logging)).
+6. `airuntime-service` writes a `GPU Restore Failed` audit entry.
 7. The message is cleared from `reason` after 1 hour, or earlier when the user starts the
    AIRuntime again.
 
@@ -881,8 +880,7 @@ After the filesystem snapshot is uploaded to S3, the pod is deleted and the GPU 
 
 **When the Pause Fails `(GET .../airuntimes/{id} -> 200 OK)`**
 
-The AIRuntime returns to `Running` on the same pod and GPU, and `reason` says why for 1 hour
-(see [Pause Failures (Asynchronous)](#pause-failures-asynchronous)):
+The AIRuntime returns to `Running` on the same pod and GPU, and `reason` says why for 1 hour:
 
 ```json
 {
@@ -897,7 +895,7 @@ The AIRuntime returns to `Running` on the same pod and GPU, and `reason` says wh
 
 **Error Responses**
 
-Unchanged from today's stop API (see [Validation Errors (Synchronous)](#validation-errors-synchronous)):
+Unchanged from today's stop API:
 
 | HTTP Status | Error Code | Description |
 |---|---|---|
@@ -970,7 +968,7 @@ readiness check:
 **When the Snapshot Could Not Be Restored `(GET .../airuntimes/{id} -> 200 OK)`**
 
 If the restore fails after `202`, the AIRuntime returns to `Stopped`, the GPU is released,
-and `reason` says why for 1 hour (see [Restore Failures](#restore-failures-asynchronous)):
+and `reason` says why for 1 hour:
 
 ```json
 {
@@ -1075,7 +1073,7 @@ start.
 | Case | Event type | Description |
 |---|---|---|
 | `POST /stop` accepted | `GPU Stopped` (existing) | Stopped GPU instance (`<name>`) |
-| Pause failed (any of the five [pause failures](#pause-and-resume-states-and-failure-handling)) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. |
+| Pause failed (any of the five pause failures) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. |
 | `POST /start` accepted | `GPU Started` (existing) | Started GPU instance (`<name>`) |
 | Snapshot unavailable (`snapshot_not_found`, `snapshot_unsupported`, `snapshot_incompatible`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It started fresh with its persistent volume. |
 | Restore failed (`restore_failed`, `restore_timeout`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It is stopped. |
@@ -1099,14 +1097,12 @@ The infrastructure requirements needed on GPU nodes running pausable runtimes
 
 | Compatibility Check | Result | Details |
 |---|---|---|
-| **End-to-end filesystem snapshot (`["/workspace", "/"]`)** | **PASS** | Verified end-to-end sandbox filesystem capture and restore across both `/workspace` and `/`. |
-| **Cross-image drift (`ubuntu-26.04-dev` → `ubuntu-26.04-interpreter`)** | **PASS** | Snapshot captured on `ubuntu-26.04-dev` restored cleanly onto `ubuntu-26.04-interpreter`. |
-| **`overlay2: "none"` guard** | **Verified** | Failed with `exit=128` (`no checkpointable filesystems`, empty `multitar.img`); confirms `overlay2` (`root:self` or `all:self`) is required. |
+| **`overlay2: "none"` guard** | **Verified** | Failed with `exit=128` (`no checkpointable filesystems`, empty `multitar.img`); confirms `overlay2: "root:self"` is required. |
 | **`runsc` upgrade (`20260831 → 20261109`)** | **PASS** | RootFS snapshot captured on `runsc-20260831` restored cleanly on `runsc-20261109` (`runsc-root-self`). |
 | **GPU pod snapshot contents (`multitar.img`)** | **PASS** | `multitar.img` (`3.0K`) contained only RootFS changes and **zero** `cuda`/`nvidia` libraries or `/dev/nvidia*` devices; `nvidia-smi` worked after restore. |
-| **Driver upgrade (`580.159.04 → 615.71.09`)** | **PASS** | Captured on `580.159.04` and restored on `615.71.09` (same `runsc-20261109`); `nvidia-smi` (`615.71.09`) and PyTorch CUDA matmul both passed. |
-| **`runsc` + Driver upgraded together** | **PASS** | Captured on `(runsc-20260831, 580.159.04)` and restored on `(runsc-20261109, 615.71.09)`; `nvidia-smi` (`615.71.09`) and PyTorch CUDA matmul both passed. |
-| **Driver rollback (`615.71.09 → 580.159.04`)** | **PASS** | Captured on `615.71.09` and restored on `580.159.04` (same `runsc-20261109`); `nvidia-smi` (`580.159.04`) and PyTorch CUDA matmul both passed. |
+| **Driver upgrade (`580.159.04 → 615.71.09`)** | **PASS** | Captured on `580.159.04` and restored on `615.71.09` (same `runsc-20261109`); `nvidia-smi` (`615.71.09`) passed. |
+| **`runsc` + Driver upgraded together** | **PASS** | Captured on `(runsc-20260831, 580.159.04)` and restored on `(runsc-20261109, 615.71.09)`; `nvidia-smi` (`615.71.09`) passed. |
+| **Driver rollback (`615.71.09 → 580.159.04`)** | **PASS** | Captured on `615.71.09` and restored on `580.159.04` (same `runsc-20261109`); `nvidia-smi` (`580.159.04`) passed. |
 
 ---
 
