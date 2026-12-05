@@ -1228,29 +1228,6 @@ The infrastructure requirements needed on GPU nodes running pausable runtimes
 
 ---
 
-### Security and Tenancy
-
-- **Encryption:** Snapshots are encrypted at rest (S3 SSE) and in transit (TLS).
-- **Integrity:** The CSI driver verifies the snapshot's sha256 before the container starts.
-- **Tenant Isolation:** Snapshots are strictly scoped to their organization, project, and region.
-- **Access Control:** Only authenticated, authorized users with access to the runtime can pause or resume it.
-- **Audit Logging:** Every pause and resume request and result is recorded in the platform audit log (see [Audit Logging](#audit-logging)).
-
----
-
-### Trade-offs
-
-- **Opt-in, chosen at create time:** gVisor adds syscall overhead and some software does not
-  run under it, so pause and resume is not forced on every runtime. Users who do not enable
-  it keep `runc` and today's stop and start behaviour. The choice cannot be changed later.
-- **In-memory state is not preserved:** Running processes, loaded model weights in VRAM,
-  KV cache, and in-progress training steps are not saved. On resume, workloads restart from
-  their entrypoint with RootFS packages, configs, and PVC data intact, and resume training
-  from checkpoints written to the persistent volume.
-- **Pause takes longer than a stop:** the capture and upload run
-  before the pod is deleted.
-
-
 ### Rejected Approaches
 
 | Rejected Approach | Why It Was Rejected |
