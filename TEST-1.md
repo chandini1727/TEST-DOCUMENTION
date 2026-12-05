@@ -76,17 +76,17 @@ For a runtime to support pause and resume, it must meet the following requiremen
 3. **Supported Billing Plans:** The existing stop rules apply to pause: only On-Demand
    runtimes can be paused. GPU compute billing freezes to **$0.00** upon pause, and the GPU
    is released to the shared pool.
-4. **RootFS size cap:** The RootFS of an AIRuntime with pause and resume enabled is capped
-   at **10 GiB** (`ROOTFS_SNAPSHOT_LIMIT_GB`), instead of the 50 GiB
-   (`ROOTFS_EPHEMERAL_LIMIT_GB`) other AIRuntimes get. Everything in the RootFS is captured
-   on pause, so the cap keeps every snapshot small enough to capture, compress and upload
-   within the pause timeout. Large files such as models and datasets belong on the
-   persistent volume, which is not part of the snapshot.
+4. **RootFS size cap (10 GiB):**
 
-   The cap uses the same per-pod gVisor flag as sandboxes: `airuntime-operator` sets the
-   annotation `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"` on the pod. A write that
-   would take the RootFS past the cap fails inside the container with "no space left on
-   device", as on a full disk.
+   - **Limit:** 10 GiB (`ROOTFS_SNAPSHOT_LIMIT_GB`), instead of the usual 50 GiB.
+   - **Why:** the whole RootFS is saved on pause, so it must stay small enough to upload
+     within the pause timeout.
+   - **Large files:** models and datasets go on the persistent volume, which is not saved
+     and has no such limit.
+   - **How:** `airuntime-operator` enforces the limit through the pod annotation
+     `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"`.
+   - **At the limit:** writes fail with `no space left on device`; the AIRuntime keeps
+     running.
 
 ---
 
@@ -613,8 +613,7 @@ flowchart LR
 
 A resume is never rejected or stopped because of the snapshot. When the snapshot cannot be
 restored, the AIRuntime starts fresh on the same reserved GPU with its persistent volume
-attached, and the user is told why. This follows how sandbox resume handles a rejected
-checkpoint in `aiagent-service`. Data on the persistent volume is always kept; only the
+attached, and the user is told why. Data on the persistent volume is always kept; only the
 packages, tools and settings installed in the RootFS since creation are lost.
 
 ```mermaid
@@ -696,7 +695,7 @@ AIRuntime is `Deploying`. The response has already been sent, so the user is tol
 |---|---|---|---|
 | `download_failed` | The S3 object is missing or cannot be downloaded to the node. Kubelet keeps retrying the mount until the restore deadline. | Checkpoint CSI driver, before the container starts | Resume could not restore the saved files: they could not be downloaded. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
 | `checksum_mismatch` | The downloaded file's `sha256` differs from the recorded `sha256`, so the file is damaged. | Checkpoint CSI driver, before the container starts | Resume could not restore the saved files: they are damaged. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
-| `restore_failed` | `runsc` rejects the RootFS image. The container waits in `StartError`, `RunContainerError` or `CrashLoopBackOff` while restoring, the same signal sandbox uses to detect a rejected restore. | `airuntime-operator`, from the pod's container status | Resume could not restore the saved files. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
+| `restore_failed` | `runsc` rejects the RootFS image. The container waits in `StartError`, `RunContainerError` or `CrashLoopBackOff` while restoring. | `airuntime-operator`, from the pod's container status | Resume could not restore the saved files. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
 | `restore_timeout` | The restore pod is not `Ready` within 10 minutes of creation, for example when the download keeps failing. | `airuntime-operator` | Resume could not restore the saved files in time. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again. |
 
 The CSI driver returns its error code in the mount error, which kubelet records as a
@@ -1202,14 +1201,7 @@ The infrastructure requirements needed on GPU nodes running pausable runtimes
    - `nvproxy = "true"`
    - `overlay2 = "root:self"`
 2. **GPU Device Bind Mount:**
-   - The GPU Operator creates the GPU device files under `/run/nvidia/driver/dev`, but `runsc` looks for them in host `/dev`. Bind-mount `/run/nvidia/driver/dev/nvidia*` to host `/dev/nvidia*` on each GPU node so the sandbox can access the GPU.
-3. **Node version labels:** `gvisor-install.yml` labels each GPU node with every `runsc`
-   RuntimeClass it serves and its NVIDIA driver version, so resume can find a compatible
-   node.
-4. **RootFS cap and scratch disk headroom:**
-   - `airuntime-operator` sets `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"` on every pod with pause and resume enabled, from `ROOTFS_SNAPSHOT_LIMIT_GB` (10 GiB).
-   - `sr-agent` is configured with `MAX_FS_CAPTURE_BYTES` (10 GiB) and `MIN_SCRATCH_FREE_BYTES` (10 GiB), and checks both before every capture.
-5. **Operator rename:** `sr-operator` replaces `sandbox-sr-operator`.
+   - The GPU Operator creates the GPU device files under `/run/nvidia/driver/dev`, but `runsc` looks for them in host `/dev`. Bind-mount `/run/nvidia/driver/dev/nvidia*` to host `/dev/nvidia*` on each GPU node so the container can access the GPU.
 
 ---
 
