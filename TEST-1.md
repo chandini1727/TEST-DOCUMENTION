@@ -173,9 +173,9 @@ Step by step:
    watcher notices it and finds all the other files that belong to the same model.
 3. **Parallel stream read.** It reads the model's files from the PVC into RAM across
    **multiple parallel streams**, so the framework finds them already in memory.
-4. **Bounded read-ahead.** Only the next shards are read into RAM, up to **8 GiB** ahead of
-   the framework, always keeping **4 GiB** of memory free for it. Reading pauses when memory
-   is low, so it never causes an OOM kill, and models of any size get the speed-up.
+4. Only the next shards are read into RAM, up to **8 GiB** ahead of the framework, always
+   keeping **4 GiB** of memory free for it. Reading pauses when memory is low, so it never
+   causes an OOM kill, and models of any size get the speed-up.
 
 ---
 
@@ -520,7 +520,7 @@ created:
 
 4. **Pod Creation (`airuntime-operator`):**
    - Watches `AIRuntime` CR and sees `spec.restore` set.
-   - Rebuilds the pod using `spec.image`, compute, env, ports, and PVC from the existing `AIRuntime` CR, with the snapshot's `runtime_class` as `runtimeClassName` and the container image pinned to the snapshot's `image_digest` (see [Compatibility Checks](#compatibility-checks)).
+   - Rebuilds the pod using `spec.image`, compute, env, ports, and PVC from the existing `AIRuntime` CR, with the snapshot's `runtime_class` as `runtimeClassName` and the container image pinned to the snapshot's `image_digest`.
    - Adds `dev.gvisor.internal.restore.fs-image-path`, `ckpt-gate` (`objectRef`, `sha256` from `spec.restore`):
 
    ```yaml
@@ -551,7 +551,7 @@ created:
    - If `runsc` rejects the RootFS image, or the pod is not `Ready` within 10 minutes, the AIRuntime starts fresh (see [Resume Failures](#resume-failures)).
 
 8. **Model Reload (`model-prefetch`):**
-   - When a model loads from the PVC, `model-prefetch` reads the next shards across parallel streams into RAM, in a bounded read-ahead window ahead of the framework.
+   - When a model loads from the PVC, `model-prefetch` reads the next shards across parallel streams into RAM, up to 8 GiB ahead of the framework.
    - Otherwise, it stays idle with zero memory or storage usage.
 
 #### Resume Flow Diagram
@@ -684,7 +684,7 @@ with `202`, and the AIRuntime starts with a fresh pod and its persistent volume.
 |---|---|---|
 | No `ready` snapshot | The AIRuntime was `Killed` or `Preempted` without a pause, so nothing was saved. It starts fresh with its persistent volume. | Nothing; `reason` stays empty and no email is sent. |
 | `snapshot_unsupported` | The record's `snapshot_type` is not supported by this release. `spec.restore` is not set and it starts fresh with its persistent volume. | Steps 6 to 8 below apply: `reason`, email and audit entry. |
-| `snapshot_incompatible` | No GPU node in the region can restore the snapshot: none serves its `runsc` runtime class with a compatible driver (see [Compatibility Checks](#compatibility-checks)). It starts fresh on the newest runtime class with its persistent volume. | Steps 6 to 8 below apply: `reason`, email and audit entry. |
+| `snapshot_incompatible` | No GPU node in the region can restore the snapshot: none serves its `runsc` runtime class with a compatible driver. It starts fresh on the newest runtime class with its persistent volume. | Steps 6 to 8 below apply: `reason`, email and audit entry. |
 
 ##### Restore Failures (Asynchronous)
 
@@ -748,144 +748,6 @@ API change, and the console reads it from there:
 ```
 
 The error code is kept only in `airuntime_snapshots.failure_reason`, as for pause failures.
-
-### Compatibility Checks
-
-A snapshot depends on the versions on the node where it was taken. The platform upgrades
-`runsc` and the NVIDIA driver over time, so the node a resume lands on may differ from the
-node that paused. Three things are checked:
-
-| What can change | Why it matters | Recorded at pause |
-|---|---|---|
-| `runsc` build | `runsc` writes its version into every checkpoint and compares it on restore, so by default only the build that wrote a snapshot can read it. Each build is installed side by side as its own RuntimeClass (`runsc-20260831`, `runsc-20261109`, ...) by `deployments/infra/runtimeclasses/gvisor/gvisor-install.yml`, the same way sandbox keeps old builds for its checkpoints. | `runtime_class` |
-| NVIDIA driver | `nvproxy` in each `runsc` build supports only the drivers listed by `runsc nvproxy list-supported-drivers`, and CUDA libraries the user installed in the RootFS must work with the host driver. | `driver_version` |
-| Container image | The saved RootFS changes sit on top of the template image. If the image tag now points to a different image, the restored files would sit on different base layers. | `image_digest` |
-
-**Recording the versions at pause.** `sr-agent` reads the pod's RuntimeClass, the node's
-driver version from `/sys/module/nvidia/version` and the image digest from the pod's
-container status, and writes them to the `SnapshotJob` status. `airuntime-service` copies
-them to the snapshot record when the snapshot is `ready`.
-
-**Labelling the nodes.** `gvisor-install.yml`, which already refuses to install a `runsc`
-build that does not support the host driver, also labels each GPU node:
-
-```yaml
-ai.neevcloud.com/runsc-20260831: "true"   # one label per RuntimeClass the node serves
-ai.neevcloud.com/runsc-20261109: "true"
-ai.neevcloud.com/nvidia-driver-version: "580.95.05"
-```
-
-**Compatibility list.** Which versions can restore a snapshot taken under other versions is
-decided by the [compatibility tests](#compatibility-testing), not assumed. The tested pairs
-are kept in `airuntime-service` configuration:
-
-```yaml
-restoreCompatibility:
-  runtimeClasses:            # snapshot's runtime class -> classes that can restore it
-    runsc-20260831: [runsc-20260831]
-    runsc-20261109: [runsc-20261109]
-  drivers:                   # snapshot's driver -> node drivers that can restore it
-    "580.82.07": ["580.82.07", "580.95.05"]
-    "580.95.05": ["580.95.05"]
-```
-
-A runtime class or driver always restores its own snapshots. Anything else is allowed only
-after the tests for that pair pass.
-
-#### Check on Resume
-
-While `POST /start` is handled, `airuntime-service` looks for a GPU node in the region that
-serves a runtime class and a driver the compatibility list allows for the snapshot, and has
-a free GPU of the AIRuntime's GPU configuration:
-
-```mermaid
-%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
-flowchart LR
-    S0(["Stopped"]) -->|POST /start| A{"Any node in the region<br/>serves a compatible<br/>runtime class and driver?"}
-    A -->|"yes, with a free GPU"| P["Reserve GPU on that node<br/>Pending, 202"] --> D["Restore with the matching<br/>runtime class and image digest"] --> R(["Running<br/>files restored"])
-    A -->|"yes, but no free GPU"| E["400 insufficient_resources<br/>stays Stopped, snapshot kept"]
-    A -->|"no node at all"| F["snapshot_incompatible<br/>fresh pod on the newest<br/>runtime class, Pending, 202"] --> RF(["Running<br/>fresh environment<br/>reason set, user emailed"])
-
-    classDef ok fill:#e8f5e9,stroke:#2e7d32
-    classDef fail fill:#fdecea,stroke:#c62828
-    classDef warn fill:#fff8e1,stroke:#f9a825
-    class R ok
-    class E warn
-    class F,RF fail
-    linkStyle 4,5 stroke:#c62828,color:#c62828
-```
-
-| Result | What happens |
-|---|---|
-| A compatible node has a free GPU | The GPU is reserved on that node; `inventory-service` filters nodes by the labels above. The pod uses the matching runtime class (the newest one when several match) and the recorded image digest. The restore continues as in the [Resume Flow](#resume-flow). |
-| Compatible nodes exist but none has a free GPU | The existing `400 insufficient_resources` is returned. The AIRuntime stays paused in `Stopped` with its snapshot kept, as for any [validation error](#validation-errors-synchronous-1), and the user can try again later. |
-| No node in the region is compatible | The snapshot can never be restored here. The AIRuntime starts fresh on the newest runtime class with `snapshot_incompatible` (see [Snapshot Unavailable](#snapshot-unavailable-synchronous)). |
-
-The pod always uses the recorded image digest (`image@sha256:...`) instead of the tag, so a
-template image update never changes the base under the restored files.
-
-#### Upgrading `runsc` and the Driver
-
-`runsc` and the driver are upgraded together, because each `runsc` build supports a fixed
-set of drivers:
-
-1. **Test first.** Run the [compatibility tests](#compatibility-testing) for the new `runsc`
-   build and driver against every runtime class and driver that still has a `ready`
-   snapshot. Passing pairs are added to the compatibility list.
-2. **Install the new `runsc` build as a new RuntimeClass** next to the existing ones. New
-   AIRuntimes and fresh starts use the newest class. The install playbook fails if the
-   node's driver is not supported by every class on it.
-3. **Upgrade the driver** only on nodes where every installed class supports the new
-   driver. Nodes are upgraded in batches, so nodes on the old pair stay available for
-   snapshots that only the old pair can restore.
-4. **Retire an old class or driver** only when no `ready` snapshot needs it. Before
-   retiring, `airuntime-service` counts the `ready` snapshots by `runtime_class` and
-   `driver_version`; snapshots that cannot move to the new versions are resumed on the old
-   nodes, or their owners are told before the old nodes are removed. A snapshot left with
-   no compatible node starts fresh with `snapshot_incompatible`.
-
-### Compatibility Testing
-
-The tests run on a staging GPU node pool before every `runsc` build or driver rollout, and
-when a template image changes. Each test runs for every GPU template (vLLM, PyTorch,
-Jupyter and the others), because templates install different libraries.
-
-**Test matrix**
-
-| # | Test | Paused on | Resumed on | Expected result |
-|---|---|---|---|---|
-| 1 | Baseline | `runsc` A, driver X | `runsc` A, driver X | Restored |
-| 2 | `runsc` upgrade | A, X | B, X | Restored if B can read A's snapshot; otherwise `snapshot_incompatible` and a fresh start |
-| 3 | Driver upgrade | A, X | A, Y | Restored, and CUDA works with the user's CUDA libraries |
-| 4 | `runsc` and driver upgraded together | A, X | B, Y | As tests 2 and 3 |
-| 5 | `runsc` rollback | B, X | A, X | Restored, or `snapshot_incompatible` |
-| 6 | Driver rollback | A, Y | A, X | Restored, or `snapshot_incompatible` |
-| 7 | Different node, same versions and GPU model | Node 1 | Node 2 | Restored |
-| 8 | Template image tag moved | Image digest D1 | Tag now points to D2 | Restored on D1 |
-| 9 | Driver not supported by `nvproxy` | A, X | Only nodes with a driver A does not support | `snapshot_incompatible` and a fresh start |
-| 10 | User-installed CUDA libraries (for example a `pip` PyTorch wheel with its own CUDA runtime) | A, X | A, Y | CUDA works; driver Y supports the CUDA runtime in the RootFS |
-
-**Steps in each test**
-
-1. Create an AIRuntime with `pauseResumeEnabled = true` on the "paused on" versions.
-2. Change the RootFS: install a system package and a `pip` package, write files under
-   `/root` and `/etc`, and change a setting. Record a checksum list of the changed files.
-   Write a file to the persistent volume.
-3. Pause with `POST /stop` and wait for `Stopped`.
-4. Resume with `POST /start` on a node with the "resumed on" versions, and wait for `Running`.
-5. Check the result:
-   - **Restore:** the expected result in the matrix; no `restore_failed` or
-     `restore_timeout`; time to `Running` recorded.
-   - **Files:** the checksum list matches, and the packages import and run.
-   - **GPU:** `nvidia-smi` works inside the container, and a CUDA test (for example
-     `torch.cuda.is_available()` and a small matrix multiply) passes.
-   - **Template:** the template's health endpoint is ready (for example vLLM `/health`).
-   - **Persistent volume:** the file written in step 2 is present.
-   - **Fallback:** where the expected result is a fresh start, `reason` is set, the email
-     is sent and the snapshot record is `failed` with `snapshot_incompatible`.
-
-A pair whose tests pass is added to the compatibility list. A pair that fails is left out,
-so its snapshots are resumed only on nodes with the original versions.
 
 ---
 
@@ -1202,11 +1064,26 @@ The infrastructure requirements needed on GPU nodes running pausable runtimes
    - The GPU Operator creates the GPU device files under `/run/nvidia/driver/dev`, but `runsc` looks for them in host `/dev`. Bind-mount `/run/nvidia/driver/dev/nvidia*` to host `/dev/nvidia*` on each GPU node so the sandbox can access the GPU.
 3. **Node version labels:** `gvisor-install.yml` labels each GPU node with every `runsc`
    RuntimeClass it serves and its NVIDIA driver version, so resume can find a compatible
-   node (see [Compatibility Checks](#compatibility-checks)).
+   node.
 4. **RootFS cap and scratch disk headroom:**
    - `airuntime-operator` sets `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"` on every pod with pause and resume enabled, from `ROOTFS_SNAPSHOT_LIMIT_GB` (10 GiB).
    - `sr-agent` is configured with `MAX_FS_CAPTURE_BYTES` (10 GiB) and `MIN_SCRATCH_FREE_BYTES` (10 GiB), and checks both before every capture.
 5. **Operator rename:** `sr-operator` replaces `sandbox-sr-operator`.
+
+---
+
+### Compatibility Checks
+
+| Compatibility Check | Result | Details |
+|---|---|---|
+| **End-to-end filesystem snapshot (`["/workspace", "/"]`)** | **PASS** | Verified end-to-end sandbox filesystem capture and restore across both `/workspace` and `/`. |
+| **Cross-image drift (`ubuntu-26.04-dev` → `ubuntu-26.04-interpreter`)** | **PASS** | Snapshot captured on `ubuntu-26.04-dev` restored cleanly onto `ubuntu-26.04-interpreter`. |
+| **`overlay2: "none"` guard** | **Verified** | Failed with `exit=128` (`no checkpointable filesystems`, empty `multitar.img`); confirms `overlay2` (`root:self` or `all:self`) is required. |
+| **`runsc` upgrade (`20260831 → 20261109`)** | **PASS** | RootFS snapshot captured on `runsc-20260831` restored cleanly on `runsc-20261109` (`runsc-root-self`). |
+| **GPU pod snapshot contents (`multitar.img`)** | **PASS** | `multitar.img` (`3.0K`) contained only RootFS changes and **zero** `cuda`/`nvidia` libraries or `/dev/nvidia*` devices; `nvidia-smi` worked after restore. |
+| **Driver upgrade (`580.159.04 → 615.71.09`)** | **PASS** | Captured on `580.159.04` and restored on `615.71.09` (same `runsc-20261109`); `nvidia-smi` (`615.71.09`) and PyTorch CUDA matmul both passed. |
+| **`runsc` + Driver upgraded together** | **PASS** | Captured on `(runsc-20260831, 580.159.04)` and restored on `(runsc-20261109, 615.71.09)`; `nvidia-smi` (`615.71.09`) and PyTorch CUDA matmul both passed. |
+| **Driver rollback (`615.71.09 → 580.159.04`)** | **PASS** | Captured on `615.71.09` and restored on `580.159.04` (same `runsc-20261109`); `nvidia-smi` (`580.159.04`) and PyTorch CUDA matmul both passed. |
 
 ---
 
@@ -1219,18 +1096,6 @@ The infrastructure requirements needed on GPU nodes running pausable runtimes
 - **Audit Logging:** Every lifecycle transition is recorded in the platform audit log.
 
 ---
-
-### Trade-offs
-
-- **Opt-in, chosen at create time:** gVisor adds syscall overhead and some software does not
-  run under it, so pause and resume is not forced on every runtime. Users who do not enable
-  it keep `runc` and today's stop and start behaviour. The choice cannot be changed later.
-- **In-memory state is not preserved:** Running processes, loaded model weights in VRAM,
-  KV cache, and in-progress training steps are not saved. On resume, workloads restart from
-  their entrypoint with RootFS packages, configs, and PVC data intact, and resume training
-  from checkpoints written to the persistent volume.
-- **Pause takes longer than a stop:** the capture and upload run
-  before the pod is deleted.
 
 
 ### Rejected Approaches
