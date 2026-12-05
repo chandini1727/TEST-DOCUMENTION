@@ -185,16 +185,6 @@ flowchart LR
     G --> H(["Model loaded,<br/>program idle"])
 ```
 
-**Memory limits:**
-
-- **8 GB read-ahead:** the program never holds more than 8 GB of upcoming shards in RAM,
-  so models of any size, even larger than RAM, load faster.
-- **4 GB always free:** loading the model needs memory too, so the program always leaves
-  at least 4 GB of the container's memory free. If free memory drops below 4 GB, it stops
-  reading and the next shard is read from the PVC as usual. It never causes an OOM kill.
-- **Idle when not used:** until a model starts loading, the program reads nothing and uses
-  no memory.
-
 ---
 
 ### Pause Flow
@@ -1069,116 +1059,60 @@ Billing follows today's stop and start events, plus snapshot storage while a run
 
 ### Audit Logging
 
-Pause and resume write audit entries the same way as today's stop and start: through the
-audit outbox (`pkg/auditoutbox`), with `resource_type` AIRuntime and the AIRuntime's name,
-region and snapshot ID in the metadata. No entry is written by hand to `audit-service`.
+Pause and resume use the existing `/stop` and `/start` APIs, so they write the same audit
+entries as today: `GPU Stopped` and `GPU Started`. No new entry is written when a pause or
+resume succeeds. Two new entries are added only for failures that happen after the API has
+returned, because the user must be able to see later why the pause or the restore did not
+work.
 
-**How each entry is attributed:**
-
-- **Request entries** (`POST /stop`, `POST /start`): written by the API handler when it
-  accepts the request. `Enqueue` attributes the entry automatically to the caller: the
-  user (with the PAT ID when one was used), or the API key.
-- **Result entries** (pause done, pause failed, resume done, restore failed): written by
-  `airuntime-service` when it syncs the result from the CR, after the response was sent.
-  The entry sets `UserID` to the user who asked: `requested_by` for a pause and
-  `resumed_by` for a resume, so the entry names that user and not the platform.
+Entries are written through the audit outbox (`pkg/auditoutbox`), as for today's stop and
+start.
 
 **When an entry is written:**
 
 | Case | Event type | Description | Attributed to |
 |---|---|---|---|
 | `POST /stop` accepted | `GPU Stopped` (existing) | Stopped GPU instance (`<name>`) | Caller |
-| Pause completed: snapshot `ready`, pod deleted, `Stopped` | `GPU Paused` (new) | GPU instance (`<name>`) paused; its files were saved (`<size>` GB) | `requested_by` |
 | Pause failed (any of the five [pause failures](#pause-and-resume-states-and-failure-handling)) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. | `requested_by` |
 | `POST /start` accepted | `GPU Started` (existing) | Started GPU instance (`<name>`) | Caller |
-| Resume completed: snapshot restored, `Running` | `GPU Resumed` (new) | GPU instance (`<name>`) resumed from its snapshot | `resumed_by` |
-| Snapshot unavailable: `snapshot_unsupported` or `snapshot_incompatible` | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It started fresh with its persistent volume. | `resumed_by` |
-| Restore failed: `download_failed`, `checksum_mismatch`, `restore_failed` or `restore_timeout` | `GPU Restore Failed` (new) | Same as above | `resumed_by` |
+| Snapshot unavailable (`snapshot_unsupported`, `snapshot_incompatible`) or restore failed (`download_failed`, `checksum_mismatch`, `restore_failed`, `restore_timeout`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It started fresh with its persistent volume. | `resumed_by` |
 
-**When no entry is written:**
+**When no new entry is written:**
 
+- **Pause or resume succeeds:** the `GPU Stopped` or `GPU Started` entry written when the
+  request was accepted is the only entry, as for `runc`.
 - **Validation errors** on `POST /stop` or `POST /start`: nothing changed, so the user sees
   only the error response, as today.
-- **Start with no `ready` snapshot** (after `Killed` or `Preempted`): only the existing
-  `GPU Started` entry is written.
-- **Pause and resume disabled (`runc`):** only the existing `GPU Stopped` and `GPU Started`
-  entries are written.
+- **Pause and resume disabled (`runc`):** unchanged.
 
-The four new event types are added to `pkg/constants/audit_events.go` and its list of
-event types. No new system actor is needed, because every new entry names a user.
+**How each entry is attributed:**
 
-Result entries are written from the sync loop, which can see the same result more than
-once. Each one therefore sets:
+- **`GPU Stopped` and `GPU Started`:** written by the API handler. `Enqueue` attributes
+  them to the caller: the user (with the PAT ID when one was used), or the API key.
+- **`GPU Pause Failed` and `GPU Restore Failed`:** written by `airuntime-service` when it
+  syncs the failure from the CR, after the response was sent. The entry sets `UserID` to
+  the user who asked (`requested_by` for a pause, `resumed_by` for a resume), so it names
+  that user and not the platform. It also sets:
+  - `id`: a UUID derived from the snapshot ID and the event type, so a repeat sync does not
+    write it twice.
+  - `occurred_at`: the time the failure happened.
 
-- `id`: a UUID derived from the snapshot ID and the event type, so a repeat is discarded.
-- `occurred_at`: the time the result happened, not the time the entry was delivered.
+The two new event types are added to `pkg/constants/audit_events.go` and its list of event
+types.
 
-#### Pause Succeeded: Everything That Is Written
-
-When a pause succeeds, the following records change, in this order. Values are
-illustrative.
-
-**1. `POST /stop` accepted (API handler, synchronous)**
-
-| Where | Field | Value |
-|---|---|---|
-| `airuntimes` | `status` | `Stopping` |
-| `airuntime_snapshots` | new record | `status: pending`, `requested_by: <caller>`, `snapshot_type: filesystem` |
-| `AIRuntime` CR | `spec.stopped` | `true` |
-| API response and console | `status`, `reason` | `Stopping`, `null` |
-| Audit log | `GPU Stopped` entry | See below |
+**Example `GPU Pause Failed` entry:**
 
 ```json
 {
-  "service_name": "airuntime-service",
-  "organization_id": "org-4h8s2k1x",
-  "project_id": "prj-7f3k2m9q",
-  "event_type": "GPU Stopped",
-  "resource_type": "airuntime",
-  "resource_id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
-  "description": "Stopped GPU instance (my-vllm-runtime)",
-  "user_id": "5e7d0a1b-...",
-  "request_id": "req-8c1f...",
-  "metadata": {
-    "name": "my-vllm-runtime",
-    "region": "as-south-1",
-    "plan_id": "gpu-rtx5090-on-demand",
-    "gpu_config_id": "gpu-cfg-rtx5090-32gb",
-    "gpu_count": 1
-  }
-}
-```
-
-**2. Pause completed (`airuntime-service` sync, asynchronous)**
-
-`SnapshotJob` is `Ready`, and the pod and GPU claim are deleted. On its next sync,
-`airuntime-service` writes:
-
-| Where | Field | Value |
-|---|---|---|
-| `airuntimes` | `status` | `Stopped` |
-| `airuntimes` | `reason` | `null` |
-| `airuntime_snapshots` | `status` | `ready` |
-| `airuntime_snapshots` | `storage_uri`, `size_bytes`, `sha256` | From the `SnapshotJob` status |
-| `airuntime_snapshots` | `runtime_class`, `driver_version`, `image_digest` | From the `SnapshotJob` status, for the [compatibility check](#compatibility-checks) on resume |
-| `AIRuntime` CR | `status.phase` | `Stopped` |
-| `billing-service` | Compute | Existing stop lifecycle event; the compute charge stops |
-| `billing-service` | Snapshot storage | `product_id: storage`, `storage_type: snapshot`, `lifecycle_action: create`, `capacity_gb` from `size_bytes` |
-| API response and console | `status`, `reason` | `Stopped`, `null` |
-| Email | None | A successful pause sends no email, as for today's stop |
-| Audit log | `GPU Paused` entry | See below |
-
-```json
-{
-  "id": "<UUID derived from snapshot ID + GPU Paused>",
+  "id": "<UUID derived from snapshot ID + GPU Pause Failed>",
   "occurred_at": "2026-12-05T10:00:15Z",
   "service_name": "airuntime-service",
   "organization_id": "org-4h8s2k1x",
   "project_id": "prj-7f3k2m9q",
-  "event_type": "GPU Paused",
+  "event_type": "GPU Pause Failed",
   "resource_type": "airuntime",
   "resource_id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
-  "description": "GPU instance (my-vllm-runtime) paused; its files were saved (0.05 GB)",
+  "description": "GPU instance (my-vllm-runtime) could not be paused: store_failed. It is still running.",
   "user_id": "5e7d0a1b-...",
   "metadata": {
     "name": "my-vllm-runtime",
@@ -1187,24 +1121,13 @@ illustrative.
     "gpu_config_id": "gpu-cfg-rtx5090-32gb",
     "gpu_count": 1,
     "snapshot_id": "9f1c2b3a-...",
-    "snapshot_type": "filesystem",
-    "snapshot_size_bytes": 45590000
+    "failure_reason": "store_failed"
   }
 }
 ```
 
-- `user_id` is `requested_by`, the user who sent `POST /stop`; `audit-service` resolves the
-  user's name and email from it.
-- There is no `request_id`, because the entry is not written on a request.
-- `storage_uri`, `sha256`, `runtime_class` and `driver_version` are internal and are not
-  put in the audit entry.
-
-The other result entries (`GPU Pause Failed`, `GPU Resumed`, `GPU Restore Failed`) have the
-same fields. They differ only in:
-
-- `event_type` and `description`: from the table above.
-- `metadata.failure_reason`: added on a failure.
-- `user_id`: `resumed_by` on a resume.
+A `GPU Restore Failed` entry has the same fields, with its own `event_type`,
+`description` and `failure_reason`, and `user_id` set to `resumed_by`.
 
 ---
 
