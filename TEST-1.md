@@ -550,7 +550,7 @@ created:
    Schedules the restore pod onto the reserved GPU node (`nodeName`). Phase moves to `Deploying`.
 
 6. **CSI Snapshot Download:**
-   Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its `sha256`. If the download or the check fails, the AIRuntime returns to `Stopped` (see [Resume Failures](#resume-failures)).
+   Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its `sha256`. If the download or the check fails, the driver refuses the mount, kubelet keeps retrying it, and the restore ends as `restore_timeout` (see [Resume Failures](#resume-failures)).
 
 7. **Container Restore & Startup (`runsc`):**
    - `runsc` restores RootFS from `fs-image-path`, attaches the CephFS PVC, and starts the container fresh with `model-prefetch` in the background.
@@ -633,7 +633,7 @@ flowchart LR
     S0(["Stopped"]) -->|POST /start| C{"Snapshot<br/>usable?"}
     C -->|yes| P["Pending<br/>GPU reserved, 202"] --> D["Deploying<br/>download, verify sha256,<br/>restore RootFS"] --> R(["Running<br/>files restored<br/>reason: null"])
     C -->|"snapshot_not_found<br/>snapshot_unsupported<br/>snapshot_incompatible"| FP["Pending to Deploying<br/>fresh runsc pod,<br/>persistent volume attached"]
-    D -->|"download_failed<br/>checksum_mismatch<br/>restore_failed<br/>restore_timeout"| F["Delete restore pod,<br/>release GPU"]
+    D -->|"restore_failed<br/>restore_timeout"| F["Delete restore pod,<br/>release GPU"]
     F --> SF(["Stopped"])
     SF --> N["Set reason and email<br/>the user who resumed"]
     FP --> RF(["Running<br/>fresh environment"])
@@ -697,25 +697,20 @@ with `202`, and the AIRuntime starts with a fresh pod and its persistent volume.
 
 ##### Restore Failures (Asynchronous)
 
-A restore can fail at four points after `POST /start` is accepted with `202`, while the
+A restore can fail at two points after `POST /start` is accepted with `202`, while the
 AIRuntime is `Deploying`. The AIRuntime does not start fresh: it returns to `Stopped` and
 the GPU is released. The response has already been sent, so the user is told through
 `reason` and by email.
 
 | Error | When it occurs | Detected by | Snapshot after the failure | Message shown to the user |
 |---|---|---|---|---|
-| `download_failed` | The S3 object cannot be downloaded to the node. Kubelet keeps retrying the mount until the restore deadline. | Checkpoint CSI driver, before the container starts | Kept; the next start tries the restore again | Resume failed: the saved files could not be downloaded. The instance is stopped. Try starting it again. |
-| `restore_timeout` | The restore pod is not `Ready` within 10 minutes of creation. | `airuntime-operator` | Kept; the next start tries the restore again | Resume failed: restoring the saved files took too long. The instance is stopped. Try starting it again. |
-| `checksum_mismatch` | The downloaded file's `sha256` differs from the recorded `sha256`, so the file is damaged. | Checkpoint CSI driver, before the container starts | Deleted; the next start is fresh | Resume failed: the saved files are damaged and were removed. The instance is stopped. Starting it again starts it fresh. |
+| `restore_timeout` | The restore pod is not `Ready` within 10 minutes of creation. This includes a snapshot that cannot be downloaded or whose `sha256` does not match: the checkpoint CSI driver refuses the mount, kubelet keeps retrying it, and the pod stays in `ContainerCreating`. | `airuntime-operator` | Kept; the next start tries the restore again | Resume failed: restoring the saved files took too long. The instance is stopped. Try starting it again. |
 | `restore_failed` | `runsc` rejects the RootFS image. The container waits in `StartError`, `RunContainerError` or `CrashLoopBackOff` while restoring. | `airuntime-operator`, from the pod's container status | Deleted; the next start is fresh | Resume failed: the saved files could not be restored and were removed. The instance is stopped. Starting it again starts it fresh. |
 
-The snapshot is kept only when the failure may be temporary. A damaged or rejected snapshot
-would fail again on every start, so it is deleted.
+The snapshot is kept after a timeout, because the cause may be temporary. A snapshot that
+`runsc` rejects would fail again on every start, so it is deleted.
 
-The CSI driver returns its error code in the mount error, which kubelet records as a
-`FailedMount` event on the pod; `airuntime-operator` reads the code from that event.
-
-For all four failures:
+For both failures:
 
 1. `airuntime-operator` detects the failure and records it on the `AIRuntime` CR:
 
@@ -724,7 +719,7 @@ For all four failures:
      restore:
        snapshotId: <snapshot_id>
        result: Failed
-       failureReason: checksum_mismatch
+       failureReason: restore_failed
    ```
 
 2. `airuntime-operator` deletes the restore pod and its GPU claim, so the GPU is released,
@@ -732,9 +727,9 @@ For all four failures:
 3. On its next sync, `airuntime-service` sets the AIRuntime status to `Stopped`. Compute
    billing never started, because it starts only at `Running`.
 4. `airuntime-service` updates the snapshot and removes `spec.restore` from the CR:
-   - `download_failed` or `restore_timeout`: the snapshot record stays `ready` and the S3
-     object is kept, so the next `POST /start` tries the restore again.
-   - `checksum_mismatch` or `restore_failed`: the snapshot record is set to `failed` with
+   - `restore_timeout`: the snapshot record stays `ready` and the S3 object is kept, so
+     the next `POST /start` tries the restore again.
+   - `restore_failed`: the snapshot record is set to `failed` with
      the error code in `failure_reason`, and the S3 object is deleted. The next
      `POST /start` starts fresh with its persistent volume.
 5. `airuntime-service` sets the error message in `reason` and emails the user who resumed
@@ -753,7 +748,7 @@ API change, and the console reads it from there:
   "name": "my-vllm-runtime",
   "pauseResumeEnabled": true,
   "status": "Stopped",
-  "reason": "Resume failed: the saved files are damaged and were removed. The instance is stopped. Starting it again starts it fresh.",
+  "reason": "Resume failed: the saved files could not be restored and were removed. The instance is stopped. Starting it again starts it fresh.",
   ...
 }
 ```
@@ -983,7 +978,7 @@ and `reason` says why for 1 hour (see [Restore Failures](#restore-failures-async
   "name": "my-vllm-runtime",
   "pauseResumeEnabled": true,
   "status": "Stopped",
-  "reason": "Resume failed: the saved files are damaged and were removed. The instance is stopped. Starting it again starts it fresh.",
+  "reason": "Resume failed: the saved files could not be restored and were removed. The instance is stopped. Starting it again starts it fresh.",
   ...
 }
 ```
@@ -1013,7 +1008,7 @@ CREATE TABLE airuntime_snapshots (
     name VARCHAR(255) NOT NULL,
     snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
-    failure_reason VARCHAR(64),           -- pause: scratch_disk_full, checkpoint_failed, empty_capture, store_failed, timeout; resume: snapshot_unsupported, download_failed, checksum_mismatch, restore_failed, restore_timeout, snapshot_incompatible
+    failure_reason VARCHAR(64),           -- pause: scratch_disk_full, checkpoint_failed, empty_capture, store_failed, timeout; resume: snapshot_unsupported, restore_failed, restore_timeout, snapshot_incompatible
     storage_uri TEXT,                     -- set when ready
     size_bytes BIGINT,                    -- set when ready
     sha256 TEXT,                          -- set when ready
@@ -1034,7 +1029,7 @@ CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airunti
 | `POST /stop` (pause) accepted | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
 | Pause succeeded | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `10:00:15` |
 | Pause failed (upload) | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
-| Restore failed, back to `Stopped` (S3 object deleted) | `9f1c...` | `a1b2...` | `5e7d...` | `7c2a...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `checksum_mismatch` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:05:00` |
+| Restore failed, back to `Stopped` (S3 object deleted) | `9f1c...` | `a1b2...` | `5e7d...` | `7c2a...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `restore_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:05:00` |
 | Resume succeeded | record deleted | | | | | | | | | | | | |
 
 A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
@@ -1083,7 +1078,7 @@ start.
 | Pause failed (any of the five [pause failures](#pause-and-resume-states-and-failure-handling)) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. |
 | `POST /start` accepted | `GPU Started` (existing) | Started GPU instance (`<name>`) |
 | Snapshot unavailable (`snapshot_not_found`, `snapshot_unsupported`, `snapshot_incompatible`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It started fresh with its persistent volume. |
-| Restore failed (`download_failed`, `checksum_mismatch`, `restore_failed`, `restore_timeout`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It is stopped. |
+| Restore failed (`restore_failed`, `restore_timeout`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It is stopped. |
 
 ---
 
