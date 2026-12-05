@@ -620,12 +620,41 @@ flowchart LR
     linkStyle 6,7 stroke:#c62828,color:#c62828
 ```
 
-##### Errors Returned by `POST /start` (Synchronous)
+##### Validation Errors (Synchronous)
 
-The existing start validation is unchanged and still rejects the request before anything
-is reserved: `invalid_status`, `not_found`, insufficient funds, `insufficient_resources` and
-`internal_server_error`. As with pause validation errors, the error is shown only in the
-response and no email is sent. The snapshot adds no new error to `POST /start`.
+The start API validates the request before anything is changed. A rejected request returns
+an error instead of `202 Accepted`, in the existing error body, and the resume does not start:
+
+- The AIRuntime stays paused in `Stopped`.
+- The snapshot is kept in S3, unchanged, and is used by the next `POST /start`.
+- No GPU is reserved and nothing is charged.
+- The error is shown only in the response; `reason` is not set and no email is sent.
+
+The user fixes the cause, for example adds funds or waits for GPUs, and sends `POST /start`
+again.
+
+```json
+{
+  "code": "insufficient_resources",
+  "message": "No GPUs available in the selected region"
+}
+```
+
+These are the existing start errors; pause and resume adds none.
+
+| HTTP Status | Error Code | When it occurs | Message shown to the user |
+|---|---|---|---|
+| `400` | `invalid_status` | The AIRuntime is not `Stopped`, `Killed` or `Preempted`, or its status changed during the request. | cannot start a GPU Instance in status `<status>` |
+| `400` | `invalid_request` | The AIRuntime is on a reserved plan. | GPU Instances on a reserved plan cannot be started |
+| `400` | `invalid_plan_id` | The AIRuntime's plan is no longer active. | the GPU Instance plan is no longer active |
+| `400` | `insufficient_resources` | The organization does not have enough funds, or no GPU is free in the region. | Insufficient funds for the selected plan / No GPUs available in the selected region |
+| `400` | `invalid_config_id` | The GPU configuration is no longer offered for GPU Instances. | The selected GPU configuration is not available for GPU Instances |
+| `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
+| `503` | `service_unavailable` | GPU availability cannot be confirmed right now. | GPU availability is being refreshed; try again shortly |
+| `500` | `internal_server_error` | The plan or funds check, database update or CR patch fails. | failed to start GPU Instance |
+
+The snapshot is not checked here, so it never causes a validation error. Snapshot problems
+are handled after `202`, as below.
 
 ##### Where Each Snapshot Failure Is Detected
 
@@ -859,7 +888,7 @@ for 1 hour (see [Resume Failures](#resume-failures)):
 
 **Error Responses**
 
-Unchanged from today's start API. The snapshot adds no new error.
+Unchanged from today's start API. On any of these errors the AIRuntime stays paused in `Stopped` with its snapshot kept (see [Validation Errors (Synchronous)](#validation-errors-synchronous-1)).
 
 ---
 
