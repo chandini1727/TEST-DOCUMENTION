@@ -627,8 +627,7 @@ packages, tools and settings installed in the RootFS since creation are lost.
 flowchart LR
     S0(["Stopped"]) -->|POST /start| C{"Snapshot<br/>usable?"}
     C -->|yes| P["Pending<br/>GPU reserved, 202"] --> D["Deploying<br/>download, verify sha256,<br/>restore RootFS"] --> R(["Running<br/>files restored<br/>reason: null"])
-    C -->|"no ready snapshot<br/>(Killed / Preempted)"| FN["Pending to Deploying<br/>fresh runsc pod,<br/>persistent volume attached"] --> RN(["Running<br/>reason: null"])
-    C -->|snapshot_unsupported| FP["Pending to Deploying<br/>fresh runsc pod,<br/>persistent volume attached"]
+    C -->|"snapshot_not_found<br/>snapshot_unsupported<br/>snapshot_incompatible"| FP["Pending to Deploying<br/>fresh runsc pod,<br/>persistent volume attached"]
     D -->|"download_failed<br/>checksum_mismatch<br/>restore_failed<br/>restore_timeout"| F["Operator recreates the pod<br/>without the snapshot,<br/>same GPU, status stays Deploying"]
     FP --> RF(["Running<br/>fresh environment"])
     F --> RF
@@ -637,10 +636,10 @@ flowchart LR
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
     classDef warn fill:#fff8e1,stroke:#f9a825
-    class R,RN ok
+    class R ok
     class F,FP fail
     class RF,N,N2 warn
-    linkStyle 6,7 stroke:#c62828,color:#c62828
+    linkStyle 4,5 stroke:#c62828,color:#c62828
 ```
 
 ##### Validation Errors (Synchronous)
@@ -687,9 +686,9 @@ with `202`, and the AIRuntime starts with a fresh pod and its persistent volume.
 
 | Case | What happens | Shown to the user |
 |---|---|---|
-| No `ready` snapshot | The AIRuntime was `Killed` or `Preempted` without a pause, so nothing was saved. It starts fresh with its persistent volume. | Nothing; `reason` stays empty and no email is sent. |
-| `snapshot_unsupported` | The record's `snapshot_type` is not supported by this release. `spec.restore` is not set and it starts fresh with its persistent volume. | Steps 6 to 8 below apply: `reason`, email and audit entry. |
-| `snapshot_incompatible` | No GPU node in the region can restore the snapshot: none serves its `runsc` runtime class with a compatible driver. It starts fresh on the newest runtime class with its persistent volume. | Steps 6 to 8 below apply: `reason`, email and audit entry. |
+| `snapshot_not_found` | There is no `ready` snapshot: the AIRuntime was `Killed` or `Preempted` without a pause, so nothing was saved. It starts fresh with its persistent volume. | The error message is set in `reason` and an email is sent to the user who resumed: "Resume could not restore the saved files: the instance was stopped without a pause, so no files were saved. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again." |
+| `snapshot_unsupported` | The record's `snapshot_type` is not supported by this release. `spec.restore` is not set and it starts fresh with its persistent volume. | The error message is set in `reason` and an email is sent to the user who resumed: "Resume could not restore the saved files: this snapshot type is not supported. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again." |
+| `snapshot_incompatible` | No GPU node in the region can restore the snapshot: none serves its `runsc` runtime class with a compatible driver. It starts fresh on the newest runtime class with its persistent volume. | The error message is set in `reason` and an email is sent to the user who resumed: "Resume could not restore the saved files: no GPU node can restore them after a platform upgrade. The instance started fresh with its persistent volume. Packages, tools and settings installed outside the persistent volume need to be set up again." |
 
 ##### Restore Failures (Asynchronous)
 
@@ -1070,64 +1069,12 @@ start.
 
 **When an entry is written:**
 
-| Case | Event type | Description | Attributed to |
-|---|---|---|---|
-| `POST /stop` accepted | `GPU Stopped` (existing) | Stopped GPU instance (`<name>`) | Caller |
-| Pause failed (any of the five [pause failures](#pause-and-resume-states-and-failure-handling)) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. | `requested_by` |
-| `POST /start` accepted | `GPU Started` (existing) | Started GPU instance (`<name>`) | Caller |
-| Snapshot unavailable (`snapshot_unsupported`, `snapshot_incompatible`) or restore failed (`download_failed`, `checksum_mismatch`, `restore_failed`, `restore_timeout`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It started fresh with its persistent volume. | `resumed_by` |
-
-**When no new entry is written:**
-
-- **Pause or resume succeeds:** the `GPU Stopped` or `GPU Started` entry written when the
-  request was accepted is the only entry, as for `runc`.
-- **Validation errors** on `POST /stop` or `POST /start`: nothing changed, so the user sees
-  only the error response, as today.
-- **Pause and resume disabled (`runc`):** unchanged.
-
-**How each entry is attributed:**
-
-- **`GPU Stopped` and `GPU Started`:** written by the API handler. `Enqueue` attributes
-  them to the caller: the user (with the PAT ID when one was used), or the API key.
-- **`GPU Pause Failed` and `GPU Restore Failed`:** written by `airuntime-service` when it
-  syncs the failure from the CR, after the response was sent. The entry sets `UserID` to
-  the user who asked (`requested_by` for a pause, `resumed_by` for a resume), so it names
-  that user and not the platform. It also sets:
-  - `id`: a UUID derived from the snapshot ID and the event type, so a repeat sync does not
-    write it twice.
-  - `occurred_at`: the time the failure happened.
-
-The two new event types are added to `pkg/constants/audit_events.go` and its list of event
-types.
-
-**Example `GPU Pause Failed` entry:**
-
-```json
-{
-  "id": "<UUID derived from snapshot ID + GPU Pause Failed>",
-  "occurred_at": "2026-12-05T10:00:15Z",
-  "service_name": "airuntime-service",
-  "organization_id": "org-4h8s2k1x",
-  "project_id": "prj-7f3k2m9q",
-  "event_type": "GPU Pause Failed",
-  "resource_type": "airuntime",
-  "resource_id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
-  "description": "GPU instance (my-vllm-runtime) could not be paused: store_failed. It is still running.",
-  "user_id": "5e7d0a1b-...",
-  "metadata": {
-    "name": "my-vllm-runtime",
-    "region": "as-south-1",
-    "plan_id": "gpu-rtx5090-on-demand",
-    "gpu_config_id": "gpu-cfg-rtx5090-32gb",
-    "gpu_count": 1,
-    "snapshot_id": "9f1c2b3a-...",
-    "failure_reason": "store_failed"
-  }
-}
-```
-
-A `GPU Restore Failed` entry has the same fields, with its own `event_type`,
-`description` and `failure_reason`, and `user_id` set to `resumed_by`.
+| Case | Event type | Description |
+|---|---|---|
+| `POST /stop` accepted | `GPU Stopped` (existing) | Stopped GPU instance (`<name>`) |
+| Pause failed (any of the five [pause failures](#pause-and-resume-states-and-failure-handling)) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. |
+| `POST /start` accepted | `GPU Started` (existing) | Started GPU instance (`<name>`) |
+| Snapshot unavailable (`snapshot_not_found`, `snapshot_unsupported`, `snapshot_incompatible`) or restore failed (`download_failed`, `checksum_mismatch`, `restore_failed`, `restore_timeout`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It started fresh with its persistent volume. |
 
 ---
 
