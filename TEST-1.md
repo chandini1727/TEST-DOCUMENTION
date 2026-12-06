@@ -53,7 +53,7 @@ The architecture is structured around two components:
   is a Kubernetes Custom Resource (`snapshotjobs.sandbox.neevcloud.com`), executed on the
   GPU node by `sr-operator` (running as the `sr-agent` DaemonSet).
   On pause, it runs `runsc fscheckpoint` on `/` without capturing CPU RAM
-  or GPU memory, verifies the capture is not empty, compresses it to `.tar.zst` and
+  or GPU memory, compresses it to `.tar.zst` and
   uploads it to S3. If any step fails, the workload is left running untouched.
 - **Checkpoint CSI driver (`checkpoint.csi.neev.io`):** On resume, downloads the snapshot
   from S3, verifies its sha256, and provides it on the node before the container starts.
@@ -235,14 +235,11 @@ is handled according to whether pause and resume was enabled when the AIRuntime 
      --leave-running \
      <container-id>
    ```
-5. **Verify the Capture:**
-   `runsc fscheckpoint` can exit cleanly and capture nothing. The reconciler checks that
-   the archive holds at least one file, and otherwise fails the job with `empty_capture`.
-6. **Upload to S3 & SnapshotJob Ready:**
+5. **Upload to S3 & SnapshotJob Ready:**
    Compresses the capture with `zstd` to `.tar.zst` and uploads it to S3 bucket
    `airuntime-snapshots`. Updates the `SnapshotJob` to `Ready`
    with `storageURI`, size, and `sha256`.
-7. **Pod Deletion, Database Record & Teardown:**
+6. **Pod Deletion, Database Record & Teardown:**
    - `airuntime-operator` sees `SnapshotJob` `Ready`, deletes the pod and GPU claim to
      release the physical GPU, and updates the `AIRuntime` phase to `Stopped`. Compute
      billing stops ($0.00).
@@ -277,10 +274,8 @@ flowchart LR
             AG["sr-operator"]
             C6["check scratch disk<br/>free space"]
             C7["runsc fscheckpoint<br/>(RootFS to node disk,<br/>workload keeps running)"]
-            C8["verify capture is not empty"]
             AG -->|"7"| C6
             C6 --> C7
-            C7 -->|"8"| C8
         end
     end
 
@@ -292,12 +287,12 @@ flowchart LR
     CR -->|"4. operator watches,<br/>sees spec.stopped"| AO
     AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
     SJ -->|"6. agent watches,<br/>claims job for its node"| AG
-    C8 -->|"9. zstd + upload"| S3
-    AG -->|"10. update SnapshotJob Ready<br/>(URI, size, sha256)"| SJ
-    SJ -->|"11. operator sees Ready"| AO
-    AO -->|"12. delete pod + GPU claim,<br/>phase Stopped"| CR
-    CR -->|"13. status sync: Stopped"| AS
-    AS -->|"14. mark snapshot ready,<br/>stop compute billing"| DB
+    C7 -->|"8. zstd + upload"| S3
+    AG -->|"9. update SnapshotJob Ready<br/>(URI, size, sha256)"| SJ
+    SJ -->|"10. operator sees Ready"| AO
+    AO -->|"11. delete pod + GPU claim,<br/>phase Stopped"| CR
+    CR -->|"12. status sync: Stopped"| AS
+    AS -->|"13. mark snapshot ready,<br/>stop compute billing"| DB
 ```
 
 #### Pause Disabled (`pauseResumeEnabled = false`, `runc`)
@@ -388,12 +383,11 @@ AIRuntime to `Running` on the same pod and GPU.
 %%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
 flowchart LR
     R0(["Running"]) -->|POST /stop| A["Stopping<br/>SnapshotJob created"]
-    A --> K["Pre-capture checks"] --> B["Filesystem capture"] --> C["Verify capture"] --> D["Upload to S3"] --> E["Snapshot ready"] --> G["Delete pod and GPU claim"] --> H(["Stopped"])
+    A --> K["Pre-capture checks"] --> B["Filesystem capture"] --> D["Upload to S3"] --> E["Snapshot ready"] --> G["Delete pod and GPU claim"] --> H(["Stopped"])
 
     A -->|timeout, 10 minutes| F["Pause failed<br/>SnapshotJob Failed"]
     K -->|scratch_disk_full| F
     B -->|checkpoint_failed| F
-    C -->|empty_capture| F
     D -->|store_failed| F
 
     F --> F1["Delete partial capture"] --> F2["Keep existing pod and GPU"] --> F3(["Running"]) --> F4["Set reason and<br/>email the user"] --> F5["Clear reason<br/>after 1 hour"]
@@ -410,10 +404,9 @@ flowchart LR
 | `scratch_disk_full` | Before the capture, `sr-agent` finds that the node's scratch disk does not have enough free space for the RootFS plus a 10 GB reserve (`MIN_SCRATCH_FREE_BYTES`). The capture is skipped, so the node disk never fills up. | Pause failed: the instance could not be paused right now. The instance is still running and compute charges continue. Try pausing again later. |
 | `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes—either because `sr-agent` on the GPU node did not pick up the job, or because capturing, compressing, or uploading the RootFS took longer than 10 minutes. `airuntime-operator` stops waiting and marks the job `Failed`. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
 | `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
-| `empty_capture` | `runsc fscheckpoint` completes, but the capture holds no file. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
 
-For all five failures:
+For all four failures:
 
 1. The `SnapshotJob` is marked `Failed` with the error code.
 2. The partial capture is deleted.
@@ -475,7 +468,7 @@ flowchart LR
     CR -->|"4. operator watches,<br/>sees spec.stopped"| AO
     AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
     SJ -->|"6. agent watches,<br/>claims job for its node"| AG
-    AG -->|"9. update SnapshotJob Failed<br/>(checkpoint_failed, empty_capture,<br/>store_failed or timeout)"| SJ
+    AG -->|"9. update SnapshotJob Failed<br/>(scratch_disk_full, checkpoint_failed,<br/>store_failed or timeout)"| SJ
     SJ -->|"10. operator sees Failed"| AO
     AO -->|"11. phase Running + PauseFailed,<br/>pod and GPU kept"| CR
     CR -->|"12. status sync: Running"| AS
@@ -1006,7 +999,7 @@ CREATE TABLE airuntime_snapshots (
     name VARCHAR(255) NOT NULL,
     snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
-    failure_reason VARCHAR(64),           -- pause: scratch_disk_full, checkpoint_failed, empty_capture, store_failed, timeout; resume: snapshot_unsupported, restore_failed, restore_timeout, snapshot_incompatible
+    failure_reason VARCHAR(64),           -- pause: scratch_disk_full, checkpoint_failed, store_failed, timeout; resume: snapshot_unsupported, restore_failed, restore_timeout, snapshot_incompatible
     storage_uri TEXT,                     -- set when ready
     size_bytes BIGINT,                    -- set when ready
     sha256 TEXT,                          -- set when ready
@@ -1037,15 +1030,15 @@ A pause ends as either `ready` or `failed`, never both. A `ready` record is dele
 
 ### Billing
 
-Billing follows today's stop and start events, plus snapshot storage while a runtime is paused:
+Billing follows strict event ordering:
 
-**GPU Compute Billing Freezes on Pause:**
-- `runc`: the existing stop billing applies.
-- Pause (`runsc`): as soon as the `SnapshotJob` completes and the pod is deleted, `airuntime-service` sends the existing stop lifecycle event to `billing-service`. The GPU compute charge drops to **$0.00**.
+**GPU Compute Billing Freezes Immediately on Pause:**
+- As soon as the `SnapshotJob` completes and the pod is deleted, `airuntime-service` sends `lifecycle_action: "pause"` to `billing-service`.
+- The GPU compute charge drops to **$0.00 immediately**.
 
-**Snapshot Storage Billed Without Grace Period (paused runtimes only):**
+**Snapshot Storage Billed Without Grace Period:**
 - Once uploaded, snapshot size (`capacity_gb`) is sent to `billing-service` (`product_id: "storage"`, `storage_type: "snapshot"`, `lifecycle_action: "create"`).
-- Storage is billed hourly for as long as the snapshot exists.
+- Storage is billed hourly for as long as the snapshot exists. PoC snapshots were 46–164 MB compressed.
 - The CephFS PVC keeps being billed at its own network-storage rate while the runtime is paused, as it is today for a stopped runtime.
 
 **Billing when Pause Fails:**
@@ -1053,7 +1046,8 @@ Billing follows today's stop and start events, plus snapshot storage while a run
 
 **Billing on Resume:**
 - Compute charges resume once the new pod is Ready. The snapshot is deleted from S3, terminating snapshot storage charges.
-- If the restore fails, the AIRuntime returns to `Stopped` and no compute is charged. Snapshot storage continues only while the snapshot is kept for a retry.
+
+**Open Question:** should snapshot storage be billed at the existing network storage price, or should a new snapshot storage price be created?
 
 ---
 
@@ -1064,9 +1058,6 @@ entries as today: `GPU Stopped` and `GPU Started`. No new entry is written when 
 resume succeeds. Two new entries are added only for failures that happen after the API has
 returned, because the user must be able to see later why the pause or the restore did not
 work.
-
-Entries are written through the audit outbox (`pkg/auditoutbox`), as for today's stop and
-start.
 
 **When an entry is written:**
 
