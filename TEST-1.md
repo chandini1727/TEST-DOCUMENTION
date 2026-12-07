@@ -272,10 +272,8 @@ flowchart LR
         subgraph Node["GPU Node"]
             direction TB
             AG["sr-operator"]
-            C6["check scratch disk<br/>free space"]
             C7["runsc fscheckpoint<br/>(RootFS to node disk,<br/>workload keeps running)"]
-            AG -->|"7"| C6
-            C6 --> C7
+            AG -->|"7"| C7
         end
     end
 
@@ -375,7 +373,7 @@ These are the existing stop errors; pause and resume adds none.
 
 ##### Pause Failures (Asynchronous)
 
-A pause can fail at five points after `POST /stop` is accepted. The capture runs with
+A pause can fail in four ways after `POST /stop` is accepted. The capture runs with
 `--leave-running`, so the workload is never suspended and every failure returns the
 AIRuntime to `Running` on the same pod and GPU.
 
@@ -383,11 +381,10 @@ AIRuntime to `Running` on the same pod and GPU.
 %%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
 flowchart LR
     R0(["Running"]) -->|POST /stop| A["Stopping<br/>SnapshotJob created"]
-    A --> K["Pre-capture checks"] --> B["Filesystem capture"] --> D["Upload to S3"] --> E["Snapshot ready"] --> G["Delete pod and GPU claim"] --> H(["Stopped"])
+    A --> B["Filesystem capture"] --> D["Upload to S3"] --> E["Snapshot ready"] --> G["Delete pod and GPU claim"] --> H(["Stopped"])
 
     A -->|timeout, 10 minutes| F["Pause failed<br/>SnapshotJob Failed"]
-    K -->|scratch_disk_full| F
-    B -->|checkpoint_failed| F
+    B -->|checkpoint_failed<br/>or interrupted| F
     D -->|store_failed| F
 
     F --> F1["Delete partial capture"] --> F2["Keep existing pod and GPU"] --> F3(["Running"]) --> F4["Set reason and<br/>email the user"] --> F5["Clear reason<br/>after 1 hour"]
@@ -396,14 +393,14 @@ flowchart LR
     classDef fail fill:#fdecea,stroke:#c62828
     class H ok
     class F,F1,F2,F3,F4,F5 fail
-    linkStyle 8,9,10,11,12 stroke:#c62828,color:#c62828
+    linkStyle 6,7,8,9,10 stroke:#c62828,color:#c62828
 ```
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
-| `scratch_disk_full` | Before the capture, `sr-agent` finds that the node's scratch disk does not have enough free space for the RootFS plus a 10 GB reserve (`MIN_SCRATCH_FREE_BYTES`). The capture is skipped, so the node disk never fills up. | Pause failed: the instance could not be paused right now. The instance is still running and compute charges continue. Try pausing again later. |
 | `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes—either because `sr-agent` on the GPU node did not pick up the job, or because capturing, compressing, or uploading the RootFS took longer than 10 minutes. `airuntime-operator` stops waiting and marks the job `Failed`. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
 | `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
+| `interrupted` | `sr-agent` on the GPU node restarts during the capture, and the retried capture does not finish either. | Pause failed: the instance could not be paused right now. The instance is still running and compute charges continue. Try pausing again later. |
 | `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
 
 For all four failures:
@@ -468,7 +465,7 @@ flowchart LR
     CR -->|"4. operator watches,<br/>sees spec.stopped"| AO
     AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
     SJ -->|"6. agent watches,<br/>claims job for its node"| AG
-    AG -->|"9. update SnapshotJob Failed<br/>(scratch_disk_full, checkpoint_failed,<br/>store_failed or timeout)"| SJ
+    AG -->|"9. update SnapshotJob Failed<br/>(checkpoint_failed, interrupted,<br/>store_failed or timeout)"| SJ
     SJ -->|"10. operator sees Failed"| AO
     AO -->|"11. phase Running + PauseFailed,<br/>pod and GPU kept"| CR
     CR -->|"12. status sync: Running"| AS
@@ -999,7 +996,7 @@ CREATE TABLE airuntime_snapshots (
     name VARCHAR(255) NOT NULL,
     snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
-    failure_reason VARCHAR(64),           -- pause: scratch_disk_full, checkpoint_failed, store_failed, timeout; resume: snapshot_unsupported, restore_failed, restore_timeout, snapshot_incompatible
+    failure_reason VARCHAR(64),           -- pause: checkpoint_failed, interrupted, store_failed, timeout; resume: snapshot_unsupported, restore_failed, restore_timeout, snapshot_incompatible
     storage_uri TEXT,                     -- set when ready
     size_bytes BIGINT,                    -- set when ready
     sha256 TEXT,                          -- set when ready
