@@ -460,19 +460,18 @@ created:
   is created with the persistent volume attached.
 - **Pause and resume enabled (`runsc`):** The steps below apply.
 
-1. **User Request & Data Lookup (`airuntime-service`):**
-   - **From API request:** User calls `POST /start` with `org_id`, `project_id`, and `airuntime_id` in the path. The request body is unchanged.
-   - **From `airuntimes` table:** Checks permissions and the existing start rules (`Stopped` or `Killed`), then reads `region`, `plan_id`, `gpu_config_id`, `gpu_count`, `template_id`, `persistent_volume_name`, and `pause_resume_enabled`.
-   - **From `airuntime_snapshots` table** (only when `pause_resume_enabled = true`): Reads the `ready` snapshot row for `airuntime_id` to get `id` (`snapshot_id`), `storage_uri`, `sha256`, `size_bytes`, and `snapshot_type`.
-   - **Snapshot choice:** Uses the snapshot when a `ready` record exists and its `snapshot_type` is supported. Otherwise the AIRuntime starts fresh with its persistent volume. The request is never rejected because of the snapshot.
+1. The user calls `POST /start`. `airuntime-service` reads the runtime from the `airuntimes`
+   table and runs the existing start checks. It also reads the runtime's `ready` snapshot from
+   `airuntime_snapshots`. If there is none, the AIRuntime starts fresh with its persistent
+   volume.
 
 2. **Billing & GPU Reservation (`airuntime-service`):**
    Unchanged from today's start: validates the active plan and funds with `billing-service`,
    reserves GPUs with `inventory-service`, then marks the runtime `Pending` in DB.
 
-3. **Spec Patch on Existing CR (`airuntime-service`):**
-   - Reads the existing `AIRuntime` CR in Kubernetes (it already holds `spec.image`, `spec.command`, `spec.env`, `spec.apps`, `spec.storage`, `spec.compute`, and `spec.pauseResumeEnabled` from before pause).
-   - Patches `spec.stopped = false` and, when a `ready` snapshot exists, `spec.restore` (`snapshotId`, `storageUri`, `sha256`), then returns `202 Pending`:
+3. `airuntime-service` sets `spec.stopped = false` on the `AIRuntime` CR, and `spec.restore`
+   when there is a snapshot, then returns `202 Pending`. The rest of the CR is unchanged
+   from before the pause.
 
    ```yaml
    apiVersion: ai.neevcloud.com/v1alpha1
@@ -491,7 +490,7 @@ created:
 
 4. **Pod Creation (`airuntime-operator`):**
    - Watches `AIRuntime` CR and sees `spec.restore` set.
-   - Rebuilds the pod using `spec.image`, compute, env, ports, and PVC from the existing `AIRuntime` CR, with the snapshot's `runtime_class` as `runtimeClassName` and the container image pinned to the snapshot's `image_digest`.
+   - Rebuilds the pod from the image, compute, env, ports and PVC already in the CR, with the snapshot's `runtime_class` as `runtimeClassName` and the container image pinned to the snapshot's `image_digest`.
    - Adds `dev.gvisor.internal.restore.fs-image-path`, `ckpt-gate` (`objectRef`, `sha256` from `spec.restore`):
 
    ```yaml
