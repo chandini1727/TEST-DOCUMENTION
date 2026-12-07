@@ -52,15 +52,13 @@ The architecture is structured around two components:
 - **SnapshotJob CR and SnapshotJobReconciler (`sr-operator`):** The `SnapshotJob`
   is a Kubernetes Custom Resource (`snapshotjobs.sandbox.neevcloud.com`), executed on the
   GPU node by `sr-operator` (running as the `sr-agent` DaemonSet).
-  On pause, it runs `runsc fscheckpoint` on the container's RootFS overlay (the
-  writable layer over the image, holding the packages, binaries and configuration
-  the user changed) without capturing CPU RAM or GPU memory, compresses it to
-  `.tar.zst` and uploads it to S3. If any step fails, the workload is left running untouched.
+  On pause, it runs `runsc fscheckpoint` on the container's RootFS overlay without
+  capturing CPU RAM or GPU memory, compresses it to `.tar.zst` and uploads it to S3. If any step fails, the workload is left running untouched.
 - **Checkpoint CSI driver (`checkpoint.csi.neev.io`):** On resume, downloads the snapshot
   from S3, verifies its sha256, and provides it on the node before the container starts.
 
 `sandbox-sr-operator` is renamed to `sr-operator` (DaemonSet `sr-agent`), as it now serves
-both sandboxes and AIRuntimes. The `SnapshotJob` CRD is unchanged.
+both sandboxes and AIRuntimes.
 
 ---
 
@@ -69,22 +67,16 @@ both sandboxes and AIRuntimes. The `SnapshotJob` CRD is unchanged.
 For a runtime to support pause and resume, it must meet the following requirements:
 
 1. **Opted in at create time:** `pauseResumeEnabled = true`.
-2. **gVisor Runtime Environment (`runsc`):** The AIRuntime must run under gVisor using the
-   `runsc` RuntimeClass, configured with `nvproxy` for NVIDIA GPU access and
-   `overlay2 = "root:self"` so that gVisor manages the container's root filesystem.
-   Because gVisor owns the root filesystem, it can capture and restore it with
-   `runsc fscheckpoint`. `runc` provides no equivalent capability, so AIRuntimes running
-   under `runc` continue with the existing stop and start behaviour.
-3. **Supported Billing Plans:** The existing stop rules apply to pause: only On-Demand
-   runtimes can be paused. GPU compute billing freezes to **$0.00** upon pause, and the GPU
-   is released to the shared pool.
-4. **RootFS size cap (10 GB):** The RootFS of an AIRuntime with pause and resume enabled
-   is limited to 10 GB (`ROOTFS_SNAPSHOT_LIMIT_GB`). The whole RootFS is saved on pause,
-   so it must stay small enough to upload within the pause timeout. Models, datasets and
-   other large files go on the persistent volume, which is not saved and has no such limit.
-   `airuntime-operator` enforces the limit through the pod annotation
-   `dev.gvisor.flag.overlay2: "root:self,size=<bytes>"`. When the limit is reached, writes
-   fail with `no space left on device`, and the AIRuntime keeps running.
+2. **gVisor Runtime Environment (`runsc`):** The AIRuntime runs under the `runsc`
+   RuntimeClass, so gVisor can save and restore its RootFS. Runtimes on `runc` keep the
+   existing stop and start.
+3. **Supported Billing Plans:** Only On-Demand runtimes can be paused. While paused,
+   GPU compute is not billed and the GPU is freed.
+4. **RootFS size cap (10 GB):** The RootFS can hold up to 10 GB
+   (`ROOTFS_SNAPSHOT_LIMIT_GB`), so that a pause can save it quickly. Keep large files,
+   like models, on the persistent volume; it is not saved and has no limit. When the
+   RootFS is full, new writes fail with `no space left on device`, but the runtime keeps
+   running.
 
 ---
 
