@@ -52,9 +52,10 @@ The architecture is structured around two components:
 - **SnapshotJob CR and SnapshotJobReconciler (`sr-operator`):** The `SnapshotJob`
   is a Kubernetes Custom Resource (`snapshotjobs.sandbox.neevcloud.com`), executed on the
   GPU node by `sr-operator` (running as the `sr-agent` DaemonSet).
-  On pause, it runs `runsc fscheckpoint` on `/` without capturing CPU RAM
-  or GPU memory, compresses it to `.tar.zst` and
-  uploads it to S3. If any step fails, the workload is left running untouched.
+  On pause, it runs `runsc fscheckpoint` on the container's RootFS overlay (the
+  writable layer over the image, holding the packages, binaries and configuration
+  the user changed) without capturing CPU RAM or GPU memory, compresses it to
+  `.tar.zst` and uploads it to S3. If any step fails, the workload is left running untouched.
 - **Checkpoint CSI driver (`checkpoint.csi.neev.io`):** On resume, downloads the snapshot
   from S3, verifies its sha256, and provides it on the node before the container starts.
 
@@ -130,7 +131,7 @@ runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
 
 | Flag | Why |
 |---|---|
-| `--path /` | Captures the RootFS writable layer: packages, binaries, configuration. |
+| `--path /` | Captures the RootFS overlay, the writable layer over the image: packages, binaries, configuration. `/` is the container's root, which is how `runsc` names the RootFS. |
 | `--direct` | Writes `multitar.img` with `O_DIRECT` when the scratch filesystem supports it, so the capture does not fill the container's page cache while the workload runs. |
 | `--leave-running` | The workload keeps running on the GPU during the capture. If anything fails, the runtime is untouched. |
 
@@ -224,8 +225,8 @@ is handled according to whether pause and resume was enabled when the AIRuntime 
    ```
 4. **Filesystem Capture (`runsc fscheckpoint`):**
    `sr-operator` (`sr-agent`) watches the API server, claims the
-   `SnapshotJob` on its worker node, and captures `/` to the node's
-   scratch directory. It does not capture CPU RAM or GPU memory, and the workload keeps
+   `SnapshotJob` on its worker node, and captures the container's RootFS overlay to
+   the node's scratch directory. It does not capture CPU RAM or GPU memory, and the workload keeps
    running on the GPU during the capture:
    ```bash
    runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
