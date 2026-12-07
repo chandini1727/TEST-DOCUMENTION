@@ -90,10 +90,6 @@ resume, a new pod starts on any node with the same GPU model, the RootFS is rest
 top of the same image, and the same CephFS PVC is attached again. Only running processes
 and memory start fresh.
 
-The changes described in this section apply only to AIRuntimes created with pause and
-resume enabled. AIRuntimes running under `runc` are unaffected and retain the existing stop
-and start behaviour.
-
 The CephFS PVC (`NEEV_WORKSPACE_DIR`) holds the user's files and every template's model
 and package caches. It is kept across pause and never copied into the snapshot, so the
 snapshot stays small.
@@ -129,29 +125,29 @@ runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
 
 #### Part 2: Model Prefetch
 
-**Problem.** After a resume, the model files are already on the PVC, so the model does not
-have to be downloaded again. However, a large model is split into several shard files,
-and they are read one at a time over a single CephFS connection. This reads at only
-**55.5 MB/s**, so loading a model from the PVC can take longer than a cold start that
+**Problem.** After a resume, the model files are already on the PVC, so nothing has to be
+downloaded again. But a large model is split into several shard files, and the model
+loader reads them one after another, in a single read stream from CephFS. That reads at
+only **55.5 MB/s**, so loading the model from the PVC can be slower than a cold start that
 downloads it from the internet.
 
-**Measured improvement.** Reading the shards at the same time across parallel
-streams raised the read speed from **55.5 MB/s** to **104.4–125.7 MB/s**. With the
-shards read this way before loading, resume became faster than a cold start.
+**Measured improvement.** Reading the next few shards ahead of the loader, in parallel
+streams, raised the read speed from **55.5 MB/s** to **104.4–125.7 MB/s**. Each shard is
+then already in RAM when the loader reaches it, and resume became faster than a cold start.
 
 **Implementation.** `airuntime-operator` adds a new volume to every runtime pod that has a
 PVC and keeps a small background program in that volume. The program starts with the
 container. It is independent of the container runtime, so AIRuntimes running under both
 `runsc` and `runc` benefit from faster model loading.
 
-This program watches the processes running in the container: every 2 seconds it looks at
-which files each process has opened. On resume, when the user tries to load a model stored
-on the PVC, the model's first file is opened, and the program sees it. It then
-finds the other files of the same model and reads the next ones from the PVC into RAM across
-parallel streams, a few shards ahead of the shard being loaded, so they are already
-in RAM and the model loads faster. Until a model is loaded, the program reads nothing. It does not load all the
-cached files into RAM at resume, because that would waste RAM if the user does not load a
-model.
+Every 2 seconds, the program checks which files the processes in the container have open.
+When the user loads a model from the PVC, the loader opens the model's first shard, and the
+program sees it. It finds the model's other shards and reads the next few into RAM in
+parallel streams, staying a few shards ahead of the loader. Each shard is then already in
+RAM when the loader reaches it, so the model loads faster.
+
+The program reads nothing until a model is loaded. It does not read every cached file into
+RAM on resume, because that would waste RAM if the user never loads a model.
 
 **How a model loads with the program.** Example: a 40 GB model in 10 shards of 4 GB each.
 
@@ -159,8 +155,8 @@ model.
 2. Shard 1 is opened on the PVC.
 3. The program, which checks open files every 2 seconds, sees shard 1 and finds the other
    shards of the same model (shards 2 to 10).
-4. While shard 1 is being loaded, the program reads shards 2 and 3 from the PVC into RAM
-   across parallel streams. This is **8 GB**, the most it reads ahead.
+4. While shard 1 loads, the program reads shards 2 and 3 into RAM in parallel streams.
+   That is **8 GB**, the most it keeps prefetched in RAM at once.
 5. Shard 1 finishes loading onto the GPU.
 6. Shard 2 is opened. It is already in RAM, so it is read from memory instead of the PVC.
 7. The program frees shard 2 from RAM and reads shard 4.
@@ -541,7 +537,7 @@ created:
    - If `runsc` rejects the RootFS image, or the pod is not `Ready` within 10 minutes, the AIRuntime returns to `Stopped`.
 
 8. **Model Reload (`model-prefetch`):**
-   - When a model loads from the PVC, `model-prefetch` reads the next shards across parallel streams into RAM, up to 8 GB ahead of the shard being loaded.
+   - When a model loads from the PVC, `model-prefetch` prefetches the next shards into RAM in parallel streams, keeping up to 8 GB prefetched at once.
    - Otherwise, it stays idle with zero memory or storage usage.
 
 #### Resume Flow Diagram
