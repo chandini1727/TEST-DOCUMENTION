@@ -163,18 +163,6 @@ RAM on resume, because that would waste RAM if the user never loads a model.
 8. Shard 3 is opened, also from RAM. The program frees it and reads shard 5.
 9. This repeats until shard 10. The model is loaded and the program goes idle.
 
-```mermaid
-%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
-flowchart LR
-    A["User starts<br/>loading the model"] --> B["Shard 1 opened<br/>on the PVC"]
-    B --> C["Program sees it and<br/>finds shards 2 to 10"]
-    C --> D["Program reads shards 2, 3<br/>into RAM (8 GB)"]
-    D --> E["Shard 2 opened:<br/>already in RAM"]
-    E --> F["Program frees shard 2,<br/>reads shard 4"]
-    F --> G["Repeats until<br/>shard 10"]
-    G --> H(["Model loaded,<br/>program idle"])
-```
-
 ---
 
 ### Pause Flow
@@ -320,13 +308,12 @@ flowchart LR
 
 #### Pause and Resume States and Failure Handling
 
-A pause can fail in two ways, and the user is told differently in each:
+A pause can fail at two points:
 
-- **Validation error (synchronous).** `POST /stop` is rejected before the pause starts.
-  The error is returned in the response to that request, and nothing else is sent.
-- **Pause failure (asynchronous).** `POST /stop` is accepted with `202`, and the snapshot
-  fails later while it is being taken. The response has already been sent, so the user is
-  told through the AIRuntime's `reason` field and by email.
+- **Validation error (synchronous).** `POST /stop` is rejected before the pause starts,
+  and the error is returned in the response.
+- **Pause failure (asynchronous).** `POST /stop` returns `202`, but saving the snapshot
+  fails later. The error is shown in the AIRuntime's `reason` field and sent by email.
 
 | | Validation error (synchronous) | Pause failure (asynchronous) |
 |---|---|---|
