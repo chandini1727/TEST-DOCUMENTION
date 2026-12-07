@@ -581,12 +581,12 @@ flowchart LR
 
 #### Resume Failures
 
-A resume can fail in three ways. In every case the user is told why in `reason` and by
-email, and data on the persistent volume is always kept.
+A resume can fail before or after `POST /start` is accepted. Data on the persistent volume
+is always kept.
 
 | Failure | When | AIRuntime after the failure |
 |---|---|---|
-| Validation error | `POST /start` is rejected | Stays `Stopped`; the snapshot is kept |
+| Validation error | `POST /start` is rejected | Stays `Stopped`. The snapshot is not used and is kept for the next start. |
 | Snapshot unavailable | `POST /start` finds no usable snapshot | Starts fresh with its persistent volume |
 | Restore failure | The restore fails after `202` | Returns to `Stopped`; the GPU is released |
 
@@ -643,9 +643,6 @@ These are the existing start errors; pause and resume adds none.
 | `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
 | `500` | `internal_server_error` | The plan or funds check, database update or CR patch fails. | failed to start GPU Instance |
 
-The snapshot is not checked here, so it never causes a validation error. Snapshot problems
-are handled after `202`, as below.
-
 ##### Snapshot Unavailable (Synchronous)
 
 When the user sends `POST /start`, `airuntime-service` first looks for a snapshot it can
@@ -660,15 +657,13 @@ with `202`, and the AIRuntime starts with a fresh pod and its persistent volume.
 
 ##### Restore Failures (Asynchronous)
 
-A restore can fail at two points after `POST /start` is accepted with `202`, while the
-AIRuntime is `Deploying`. The AIRuntime does not start fresh: it returns to `Stopped` and
-the GPU is released. The response has already been sent, so the user is told through
-`reason` and by email.
+A restore can still fail after `POST /start` is accepted. When it does, the AIRuntime goes
+back to `Stopped` and the GPU is released. The error is shown in `reason` and sent by email.
 
-| Error | When it occurs | Detected by | Snapshot after the failure | Message shown to the user |
-|---|---|---|---|---|
-| `restore_timeout` | The restore pod is not `Ready` within 10 minutes of creation. This includes a snapshot that cannot be downloaded or whose `sha256` does not match: the checkpoint CSI driver refuses the mount, kubelet keeps retrying it, and the pod stays in `ContainerCreating`. | `airuntime-operator` | Kept; the next start tries the restore again | Resume failed: restoring the saved files took too long. The instance is stopped. Try starting it again. |
-| `restore_failed` | `runsc` rejects the RootFS image. The container waits in `StartError`, `RunContainerError` or `CrashLoopBackOff` while restoring. | `airuntime-operator`, from the pod's container status | Deleted; the next start is fresh | Resume failed: the saved files could not be restored and were removed. The instance is stopped. Starting it again starts it fresh. |
+| Error | When it occurs | Message shown to the user |
+|---|---|---|
+| `restore_timeout` | The restore pod is not `Ready` within 10 minutes, for example because the snapshot cannot be downloaded or its `sha256` does not match. | Resume failed: restoring the saved files took too long. The instance is stopped. Try starting it again. |
+| `restore_failed` | `runsc` rejects the RootFS image. The container waits in `StartError`, `RunContainerError` or `CrashLoopBackOff` while restoring. | Resume failed: the saved files could not be restored and were removed. The instance is stopped. Starting it again starts it fresh. |
 
 The snapshot is kept after a timeout, because the cause may be temporary. A snapshot that
 `runsc` rejects would fail again on every start, so it is deleted.
