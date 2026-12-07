@@ -177,7 +177,7 @@ is handled according to whether pause and resume was enabled when the AIRuntime 
 
 1. **User Request & Validation:**
    The customer calls `/stop`. `airuntime-service` checks permissions and the existing stop
-   rules (on-demand plan, `Running` phase). Because `pauseResumeEnabled = true`, it creates
+   rules (`Running` phase). Because `pauseResumeEnabled = true`, it creates
    a snapshot record with status `pending` in the database, and transitions runtime phase to
    `Stopping`.
 2. **Spec Patch via Kubernetes API Server:**
@@ -342,15 +342,14 @@ These are the existing stop errors; pause and resume adds none.
 | HTTP Status | Error Code | When it occurs | Message shown to the user |
 |---|---|---|---|
 | `400` | `invalid_status` | The AIRuntime is in a status that cannot be stopped, for example `Killed`, `Failed` or `Terminating`. | cannot stop a GPU Instance in status `<status>` |
-| `400` | `invalid_request` | The AIRuntime is on a reserved plan. | GPU Instances on a reserved plan cannot be stopped |
 | `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
 | `500` | `internal_server_error` | The plan check, database update or CR patch fails. | failed to stop GPU Instance |
 
 ##### Pause Failures (Asynchronous)
 
-A pause can fail in four ways after `POST /stop` is accepted. The capture runs with
-`--leave-running`, so the workload is never suspended and every failure returns the
-AIRuntime to `Running` on the same pod and GPU.
+A pause can still fail after `POST /stop` is accepted. The workload keeps running during
+the capture, so when a pause fails, the AIRuntime goes back to `Running` on the same pod
+and GPU.
 
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
@@ -373,7 +372,7 @@ flowchart LR
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
-| `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes—either because `sr-agent` on the GPU node did not pick up the job, or because capturing, compressing, or uploading the RootFS took longer than 10 minutes. `airuntime-operator` stops waiting and marks the job `Failed`. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
+| `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
 | `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
 | `interrupted` | `sr-agent` on the GPU node restarts during the capture, and the retried capture does not finish either. | Pause failed: the instance could not be paused right now. The instance is still running and compute charges continue. Try pausing again later. |
 | `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
@@ -757,6 +756,8 @@ POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes
 - AIRuntimes with pause and resume enabled are placed only on GPU nodes that support gVisor.
 - AIRuntimes with pause and resume enabled have a 10 GB RootFS; large files belong on the persistent volume.
 - The value is immutable: an existing AIRuntime cannot switch between `runsc` and `runc`.
+- Pause and resume needs an on-demand plan. A create with `pauseResumeEnabled = true` on a
+  reserved plan is rejected, so a paused AIRuntime is never on a reserved plan.
 
 **Request**
 
@@ -794,7 +795,11 @@ Unchanged, with the new field included:
 
 **Error Responses**
 
-Unchanged from today's create API.
+Today's create errors, plus:
+
+| HTTP Status | Error Code | When it occurs | Message shown to the user |
+|---|---|---|---|
+| `400` | `invalid_request` | `pauseResumeEnabled = true` with a reserved plan. | pause and resume needs an on-demand plan |
 
 ## 2. Pause AIRuntime (`/stop`)
 
@@ -865,7 +870,6 @@ Unchanged from today's stop API:
 | HTTP Status | Error Code | Description |
 |---|---|---|
 | `400` | `invalid_status` | The AIRuntime is in a status that cannot be stopped. |
-| `400` | `invalid_request` | The AIRuntime is on a reserved plan. |
 | `404` | `not_found` | The AIRuntime does not exist in the project. |
 | `500` | `internal_server_error` | The plan check, database update or CR patch fails. |
 
