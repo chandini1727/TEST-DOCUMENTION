@@ -317,11 +317,10 @@ A pause can fail at two points:
 
 | | Validation error (synchronous) | Pause failure (asynchronous) |
 |---|---|---|
-| When it occurs | While `POST /stop` is handled, before anything changes | After `202`, while the AIRuntime is `Stopping` |
+| When it occurs | When `POST /stop` is checked, before the pause starts | After `202`, while the AIRuntime is `Stopping` |
 | Response to `POST /stop` | `400`, `404` or `500` with `code` and `message` | `202` with `status: Stopping` |
-| Where the user sees the error | Only in the response to that request | In `reason` on `GET` and `List`, and in the console |
+| Where the user sees the error | In the `POST /stop` response | In the AIRuntime's `reason` field, and by email to the user |
 | Error shown to the user | Error code and message, in the response | Error message, in `reason` |
-| Email | Not sent | Sent to the organization owners |
 | How long the error is shown | Only in that response | 1 hour from when the error is sent to the user |
 | AIRuntime after the error | Unchanged status, still running | `Running` on the same GPU; the partial capture is removed |
 
