@@ -82,29 +82,7 @@ For a runtime to support pause and resume, it must meet the following requiremen
 
 ### Implementation Plan
 
-#### Overview
-
-On pause, the container's RootFS (installed packages, binaries and configuration) is
-saved to S3 with `runsc fscheckpoint`, the pod is deleted and the GPU is released. On
-resume, a new pod starts on any node with the same GPU model, the RootFS is restored on
-top of the same image, and the same CephFS PVC is attached again. Only running processes
-and memory start fresh.
-
-The CephFS PVC (`NEEV_WORKSPACE_DIR`) holds the user's files and every template's model
-and package caches. It is kept across pause and never copied into the snapshot, so the
-snapshot stays small.
-
-Because models stay on CephFS, nothing is downloaded again on resume, but the model files
-must be read back from CephFS when the model is loaded. These files are read one
-after another over a single stream at about 55.5 MB/s, so a resumed runtime can take
-longer to load its model than a cold start that downloads it. To fix this, a small background
-program runs inside the runtime. When the user starts loading a
-model, it reads the model's files in parallel across multiple streams instead of one by one,
-increasing read throughput (**104.4–125.7 MB/s**). The files are then already in
-memory when they are needed, and the model loads faster than in a cold start. If the
-user does not load a model, the program stays idle and uses no memory.
-
-#### Part 1: Filesystem Capture (`runsc fscheckpoint`)
+#### Filesystem Capture (`runsc fscheckpoint`)
 
 `sr-operator` captures the container's RootFS with `runsc fscheckpoint`:
 
@@ -122,46 +100,6 @@ runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
 | `--path /` | Captures the RootFS overlay, the writable layer over the image: packages, binaries, configuration. `/` is the container's root, which is how `runsc` names the RootFS. |
 | `--direct` | Writes `multitar.img` with `O_DIRECT` when the scratch filesystem supports it, so the capture does not fill the container's page cache while the workload runs. |
 | `--leave-running` | The workload keeps running on the GPU during the capture. If anything fails, the runtime is untouched. |
-
-#### Part 2: Model Prefetch
-
-**Problem.** After a resume, the model files are already on the PVC, so nothing has to be
-downloaded again. But a large model is split into several shard files, and the model
-loader reads them one after another, in a single read stream from CephFS. That reads at
-only **55.5 MB/s**, so loading the model from the PVC can be slower than a cold start that
-downloads it from the internet.
-
-**Measured improvement.** Reading the next few shards ahead of the loader, in parallel
-streams, raised the read speed from **55.5 MB/s** to **104.4–125.7 MB/s**. Each shard is
-then already in RAM when the loader reaches it, and resume became faster than a cold start.
-
-**Implementation.** `airuntime-operator` adds a new volume to every runtime pod that has a
-PVC and keeps a small background program in that volume. The program starts with the
-container. It is independent of the container runtime, so AIRuntimes running under both
-`runsc` and `runc` benefit from faster model loading.
-
-Every 2 seconds, the program checks which files the processes in the container have open.
-When the user loads a model from the PVC, the loader opens the model's first shard, and the
-program sees it. It finds the model's other shards and reads the next few into RAM in
-parallel streams, staying a few shards ahead of the loader. Each shard is then already in
-RAM when the loader reaches it, so the model loads faster.
-
-The program reads nothing until a model is loaded. It does not read every cached file into
-RAM on resume, because that would waste RAM if the user never loads a model.
-
-**How a model loads with the program.** Example: a 40 GB model in 10 shards of 4 GB each.
-
-1. The user starts loading the model, for example with `vllm serve`.
-2. Shard 1 is opened on the PVC.
-3. The program, which checks open files every 2 seconds, sees shard 1 and finds the other
-   shards of the same model (shards 2 to 10).
-4. While shard 1 loads, the program reads shards 2 and 3 into RAM in parallel streams.
-   That is **8 GB**, the most it keeps prefetched in RAM at once.
-5. Shard 1 finishes loading onto the GPU.
-6. Shard 2 is opened. It is already in RAM, so it is read from memory instead of the PVC.
-7. The program frees shard 2 from RAM and reads shard 4.
-8. Shard 3 is opened, also from RAM. The program frees it and reads shard 5.
-9. This repeats until shard 10. The model is loaded and the program goes idle.
 
 ---
 
@@ -516,13 +454,9 @@ created:
    Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its `sha256`. If the download or the check fails, the driver refuses the mount, kubelet keeps retrying it, and the restore ends as `restore_timeout`.
 
 7. **Container Restore & Startup (`runsc`):**
-   - `runsc` restores RootFS from `fs-image-path`, attaches the CephFS PVC, and starts the container fresh with `model-prefetch` in the background.
+   - `runsc` restores RootFS from `fs-image-path`, attaches the CephFS PVC, and starts the container fresh.
    - Once `Ready`, phase moves to `Running`, compute billing restarts, and the S3 snapshot and DB record are deleted.
    - If `runsc` rejects the RootFS image, or the pod is not `Ready` within 10 minutes, the AIRuntime returns to `Stopped`.
-
-8. **Model Reload (`model-prefetch`):**
-   - When a model loads from the PVC, `model-prefetch` prefetches the next shards into RAM in parallel streams, keeping up to 8 GB prefetched at once.
-   - Otherwise, it stays idle with zero memory or storage usage.
 
 #### Resume Flow Diagram
 
@@ -709,8 +643,6 @@ API change, and the console reads it from there:
   ...
 }
 ```
-
-The error code is kept only in `airuntime_snapshots.failure_reason`, as for pause failures.
 
 ---
 
@@ -1016,8 +948,6 @@ Billing follows strict event ordering:
 
 **Billing on Resume:**
 - Compute charges resume once the new pod is Ready. The snapshot is deleted from S3, terminating snapshot storage charges.
-
-**Open Question:** should snapshot storage be billed at the existing network storage price, or should a new snapshot storage price be created?
 
 ---
 
