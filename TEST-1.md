@@ -353,11 +353,11 @@ stateDiagram-v2
     S3 --> S4 : 3. capture started (sr-operator)
     S4 --> S5 : 4. job Ready, pod and GPU deleted (airuntime-operator)
     S5 --> S6 : 5. CR synced to DB (airuntime-service)
-    S6 --> [*]
+    S6 --> [*] : final state = Stopped (pause succeeded)
 
     S4 --> F1 : F1. job Failed or timeout (sr-operator, airuntime-operator)
     F1 --> F2 : F2. CR synced to DB, stop withdrawn (airuntime-service)
-    F2 --> [*]
+    F2 --> [*] : final state = Running (pause failed)
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
