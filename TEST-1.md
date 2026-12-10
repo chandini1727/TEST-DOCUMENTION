@@ -72,11 +72,6 @@ For a runtime to support pause and resume, it must meet the following requiremen
    existing stop and start.
 3. **Supported Billing Plans:** Only On-Demand runtimes can be paused. While paused,
    GPU compute is not billed and the GPU is freed.
-4. **RootFS size cap (10 GB):** The RootFS can hold up to 10 GB
-   (`ROOTFS_SNAPSHOT_LIMIT_GB`), so that a pause can save it quickly. Keep large files,
-   like models, on the persistent volume; it is not saved and has no limit. When the
-   RootFS is full, new writes fail with `no space left on device`, but the runtime keeps
-   running.
 
 ---
 
@@ -100,6 +95,12 @@ runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
 | `--path /` | Captures the RootFS overlay, the writable layer over the image: packages, binaries, configuration. `/` is the container's root, which is how `runsc` names the RootFS. |
 | `--direct` | Writes `multitar.img` with `O_DIRECT` when the scratch filesystem supports it, so the capture does not fill the container's page cache while the workload runs. |
 | `--leave-running` | The workload keeps running on the GPU during the capture. If anything fails, the runtime is untouched. |
+
+Just before the capture, `sr-agent` writes an empty marker file, `/.neev-capture-marker`, in the
+container with `runsc exec /bin/sh`. `runsc fscheckpoint` can exit cleanly having captured
+nothing, so a capture without the marker fails as `empty_capture`. An image without
+`/bin/sh`, or with a read-only root, cannot take the marker; it is captured without one, and
+an empty capture is then accepted. The marker is removed from the container after the capture.
 
 ---
 
@@ -244,7 +245,7 @@ flowchart LR
     AS -->|"8. stop compute billing"| DB
 ```
 
-#### Pause and Resume States and Failure Handling
+#### Pause States and Failure Handling
 
 A pause can fail at two points:
 
@@ -257,9 +258,9 @@ A pause can fail at two points:
 |---|---|---|
 | When it occurs | When `POST /stop` is checked, before the pause starts | After `202`, while the AIRuntime is `Stopping` |
 | Response to `POST /stop` | `400`, `404` or `500` with `code` and `message` | `202` with `status: Stopping` |
-| Where the user sees the error | In the `POST /stop` response | In the AIRuntime's `reason` field, and by email to the user |
+| Where the user sees the error | In the `POST /stop` response | In the AIRuntime's `reason` field, and by email to the organization owners |
 | Error shown to the user | Error code and message, in the response | Error message, in `reason` |
-| How long the error is shown | Only in that response | 1 hour from when the error is sent to the user |
+| How long the error is shown | Only in that response | Until the user stops the AIRuntime again |
 | AIRuntime after the error | Unchanged status, still running | `Running` on the same GPU; the partial capture is removed |
 
 ##### Validation Errors (Synchronous)
@@ -289,40 +290,102 @@ A pause can still fail after `POST /stop` is accepted. The workload keeps runnin
 the capture, so when a pause fails, the AIRuntime goes back to `Running` on the same pod
 and GPU.
 
+Each state below shows the AIRuntime CR, the `airuntimes` row and the `airuntime_snapshots`
+row while the AIRuntime is in it. The green path is a pause that succeeds; the red path
+is a pause that fails and leaves the AIRuntime running.
+
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "18px"}, "flowchart": {"useMaxWidth": false, "wrappingWidth": 400, "nodeSpacing": 50, "rankSpacing": 60}}}%%
-flowchart LR
-    R0(["Running"]) -->|POST /stop| A["Stopping<br/>SnapshotJob created"]
-    A --> B["Filesystem capture"] --> D["Upload to S3"] --> E["Snapshot ready"] --> G["Delete pod and GPU claim"] --> H(["Stopped"])
+stateDiagram-v2
+    direction TB
 
-    A -->|timeout, 10 minutes| F["Pause failed<br/>SnapshotJob Failed"]
-    B -->|checkpoint_failed<br/>or interrupted| F
-    D -->|store_failed| F
+    state "Running" as Running
+    Running : airuntimes.status = Running, reason = NULL
+    Running : no airuntime_snapshots row for this pause yet
+    Running : pod and GPU allocated, compute billed
 
-    F --> F1["Delete partial capture"] --> F2["Keep existing pod and GPU"] --> F3(["Running"]) --> F4["Set reason and<br/>email the user"] --> F5["Clear reason<br/>after 1 hour"]
+    state "Stopping: capturing the RootFS" as Capturing
+    Capturing : airuntimes.status = Stopping, reason = NULL
+    Capturing : airuntime_snapshots row created, status = pending
+    Capturing : CR spec.stopped = true, spec.pauseSnapshotId = row id
+    Capturing : SnapshotJob runs runsc fscheckpoint, the workload keeps running
+    Capturing : pod and GPU kept, compute billed
+
+    state "Stopping: uploading to S3" as Uploading
+    Uploading : airuntimes.status = Stopping
+    Uploading : airuntime_snapshots.status = pending
+    Uploading : pod and GPU kept, compute billed
+
+    state "Stopping: snapshot saved" as Saved
+    Saved : airuntimes.status = Stopping
+    Saved : airuntime_snapshots.status = ready
+    Saved : storage_uri, size_bytes, sha256 and image_digest set
+    Saved : operator deletes the pod and the GPU claim
+
+    state "Stopped (paused)" as Stopped
+    Stopped : airuntimes.status = Stopped, stopped_at set
+    Stopped : airuntime_snapshots.status = ready, kept for resume
+    Stopped : GPU released, compute billing stopped
+    Stopped : snapshot storage billed while it is kept
+
+    state "Pause failed" as PauseFailed
+    PauseFailed : CR phase = Running, PauseFailed condition set
+    PauseFailed : CR status.snapshot.failureReason and failedAt set
+    PauseFailed : SnapshotJob deleted, partial capture removed
+    PauseFailed : airuntimes.status = Stopping, airuntime_snapshots.status = pending
+    PauseFailed : pod and GPU kept, compute billed
+
+    state "Running with the error shown" as RunningError
+    RunningError : CR spec.stopped = false, the stop is withdrawn
+    RunningError : airuntime_snapshots.status = failed, failure_reason set
+    RunningError : airuntimes.status = Running, reason = failure message
+    RunningError : org owners emailed once, GPU Pause Failed audit entry
+    RunningError : same pod and GPU, compute billed
+
+    state "Resume (see Resume Flow)" as Resume
+
+    [*] --> Running
+    Running --> Capturing : POST /stop returns 202
+    Capturing --> Uploading : capture holds the RootFS
+    Uploading --> Saved : upload done, SnapshotJob Ready
+    Saved --> Stopped : pod and GPU claim deleted
+    Stopped --> Resume : POST /start
+
+    Capturing --> PauseFailed : checkpoint_failed, empty_capture, interrupted or timeout
+    Uploading --> PauseFailed : store_failed or timeout
+    PauseFailed --> RunningError : airuntime-service syncs the failure
+    RunningError --> Capturing : next POST /stop clears reason, creates a new pending row
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
-    class H ok
-    class F,F1,F2,F3,F4,F5 fail
-    linkStyle 6,7,8,9,10 stroke:#c62828,color:#c62828
+    class Saved,Stopped ok
+    class PauseFailed,RunningError fail
 ```
+
+What the next request does in each state:
+
+| State | `POST /stop` | `POST /start` | `DELETE` |
+|---|---|---|---|
+| Running | Starts a pause: `202`, a new `pending` snapshot row | `202`, nothing to do: already running | Deletes the AIRuntime and its snapshot rows |
+| Stopping (capturing, uploading or saved) | `202`, nothing to do: the pause is already running | `400 invalid_status`: cannot start while `Stopping` | Deletes the AIRuntime and its snapshot rows |
+| Stopped (paused) | `202`, nothing to do: already stopped | Resumes from the `ready` snapshot | Deletes the AIRuntime, its snapshot rows and the stored snapshot |
+| Running with the error shown | Starts a new pause: `reason` is cleared, a new `pending` row is created, and the `failed` row is kept | `202`, nothing to do: already running | Deletes the AIRuntime and its snapshot rows |
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
-| `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes. | Pause failed: the pause did not complete in time. The instance is still running and compute charges continue. Try pausing again. |
-| `checkpoint_failed` | `runsc fscheckpoint` exits with an error. | Pause failed: the instance's files could not be saved. The instance is still running and compute charges continue. Try pausing again. |
-| `interrupted` | `sr-agent` on the GPU node restarts during the capture, and the retried capture does not finish either. | Pause failed: the instance could not be paused right now. The instance is still running and compute charges continue. Try pausing again later. |
-| `store_failed` | The upload to S3 fails after its retries. | Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again. |
+| `timeout` | The `SnapshotJob` does not reach `Ready` within 10 minutes of the stop. | Stop timed out before the instance's files were saved. Please retry. |
+| `checkpoint_failed` | `runsc fscheckpoint` exits with an error, the region cannot run a `SnapshotJob` (no CRD or no permission), or the capture does not hold the RootFS. | Stop failed while capturing the instance's files. Please retry; contact support if this keeps happening. |
+| `empty_capture` | `runsc fscheckpoint` exits cleanly but the capture does not hold the marker, so nothing was saved. | Stop failed because no files were captured from the instance. Please retry; contact support if this keeps happening. |
+| `interrupted` | `sr-agent` on the GPU node restarts during the capture, and the retried capture does not finish either. | Stop was interrupted before it finished. Please retry. |
+| `store_failed` | The upload to S3 fails after its retries. | Stop failed while saving the captured files. Please retry; contact support if this keeps happening. |
 
-For all four failures:
+For all five failures:
 
 1. The `SnapshotJob` is marked `Failed` with the error code.
 2. The partial capture is deleted.
 3. The existing pod keeps running and the GPU stays allocated; compute is still charged.
 4. The AIRuntime status returns to `Running`.
-5. Once `airuntime-service` syncs the failure, the error message is set in `reason`, an email is sent to the user and a `GPU Pause Failed` audit entry is written.
-6. The message is cleared from `reason` after 1 hour.
+5. Once `airuntime-service` syncs the failure, the stop is withdrawn, the error message is set in `reason`, the organization owners are emailed once and a `GPU Pause Failed` audit entry is written.
+6. The message stays in `reason` until the user stops the AIRuntime again; that stop clears it.
 
 The message is returned in the existing `reason` field of the AIRuntime response, so
 `GET` and `List` show it with no API change, and the console reads it from there:
@@ -333,10 +396,37 @@ The message is returned in the existing `reason` field of the AIRuntime response
   "name": "my-vllm-runtime",
   "pauseResumeEnabled": true,
   "status": "Running",
-  "reason": "Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again.",
+  "reason": "Stop failed while saving the captured files. Please retry; contact support if this keeps happening.",
   ...
 }
 ```
+
+The email uses the existing GPU AI Instance failure template:
+
+| Part | Text |
+|---|---|
+| Subject and headline | GPU AI Instance Stop Failed |
+| Summary | We could not stop your GPU AI Instance '`<name>`'. It is still running and compute charges continue. |
+| Reason | The message from the table above |
+
+##### Stop Without a Snapshot
+
+The stop is withdrawn only when a live capture fails. When there is no running gVisor
+container to capture, withdrawing it would keep the pod and GPU, and every later stop would
+be withdrawn the same way. So `airuntime-operator` stops the AIRuntime as a stop without
+pause and resume does, without a snapshot:
+
+| Case | When it occurs |
+|---|---|
+| No pod | The pod was evicted or its node was lost. |
+| Container not running | The container is in `CrashLoopBackOff` or waiting to start, or the pod is being deleted. |
+| Wrong runtime class | The pod does not run under the AIRuntime's gVisor runtime class. |
+| Invalid snapshot id | `spec.pauseSnapshotId` is not a snapshot id. |
+
+The pod and GPU claim are deleted and the AIRuntime goes to `Stopped`; compute billing
+stops. The snapshot record is marked `failed` with `checkpoint_failed`. This is not a pause
+failure: `reason` is not set, no email is sent and no audit entry is written. The next start
+restores the latest `ready` snapshot, if there is one.
 
 ##### Pause Failure Sequence
 
@@ -377,13 +467,13 @@ flowchart LR
     CR -->|"4. operator watches,<br/>sees spec.stopped"| AO
     AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
     SJ -->|"6. agent watches,<br/>claims job for its node"| AG
-    AG -->|"9. update SnapshotJob Failed<br/>(checkpoint_failed, interrupted,<br/>store_failed or timeout)"| SJ
+    AG -->|"9. update SnapshotJob Failed<br/>(checkpoint_failed, empty_capture,<br/>interrupted or store_failed)"| SJ
     SJ -->|"10. operator sees Failed"| AO
     AO -->|"11. phase Running + PauseFailed,<br/>pod and GPU kept"| CR
     CR -->|"12. status sync: Running"| AS
     AS -->|"13. patch spec.stopped = false"| CR
     AS -->|"14. mark snapshot record failed<br/>(failure_reason)"| DB
-    AS -->|"15. email the user who paused<br/>(Pause Failed, reason)"| U
+    AS -->|"15. email the org owners<br/>(Stop Failed, reason)"| U
 ```
 
 ---
@@ -680,7 +770,6 @@ POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes
 
 - The value is stored with the AIRuntime and returned in every AIRuntime response.
 - AIRuntimes with pause and resume enabled are placed only on GPU nodes that support gVisor.
-- AIRuntimes with pause and resume enabled have a 10 GB RootFS; large files belong on the persistent volume.
 - The value is immutable: an existing AIRuntime cannot switch between `runsc` and `runc`.
 - Pause and resume needs an on-demand plan. A create with `pauseResumeEnabled = true` on a
   reserved plan is rejected, so a paused AIRuntime is never on a reserved plan.
@@ -784,7 +873,7 @@ The AIRuntime returns to `Running` on the same pod and GPU, and `reason` says wh
   "name": "my-vllm-runtime",
   "pauseResumeEnabled": true,
   "status": "Running",
-  "reason": "Pause failed: the saved files could not be stored. The instance is still running and compute charges continue. Try pausing again.",
+  "reason": "Stop failed while saving the captured files. Please retry; contact support if this keeps happening.",
   ...
 }
 ```
@@ -901,7 +990,7 @@ CREATE TABLE airuntime_snapshots (
     name VARCHAR(255) NOT NULL,
     snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
-    failure_reason VARCHAR(64),           -- pause: checkpoint_failed, interrupted, store_failed, timeout; resume: snapshot_unsupported, restore_failed, restore_timeout, snapshot_incompatible
+    failure_reason VARCHAR(64),           -- pause: checkpoint_failed, empty_capture, interrupted, store_failed, timeout, internal_error; resume: snapshot_unsupported, restore_failed, restore_timeout, snapshot_incompatible
     storage_uri TEXT,                     -- set when ready
     size_bytes BIGINT,                    -- set when ready
     sha256 TEXT,                          -- set when ready
@@ -964,7 +1053,7 @@ work.
 | Case | Event type | Description |
 |---|---|---|
 | `POST /stop` accepted | `GPU Stopped` (existing) | Stopped GPU instance (`<name>`) |
-| Pause failed (any of the five pause failures) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. |
+| Pause failed (any of the four pause failures) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. |
 | `POST /start` accepted | `GPU Started` (existing) | Started GPU instance (`<name>`) |
 | Snapshot unavailable (`snapshot_not_found`, `snapshot_unsupported`, `snapshot_incompatible`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It started fresh with its persistent volume. |
 | Restore failed (`restore_failed`, `restore_timeout`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It is stopped. |
