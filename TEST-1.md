@@ -332,7 +332,7 @@ stateDiagram-v2
     S2 : airuntimes DB status = Stopping
     S2 : airuntime_snapshots DB status = pending
     S2 : CR spec.stopped = true
-    S2 : CR status.phase = Running
+    S2 : CR status.phase = Stopping
     S2 : SnapshotJob = none
 
     state "Pause started" as S3
