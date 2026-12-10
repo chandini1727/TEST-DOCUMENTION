@@ -607,7 +607,7 @@ stateDiagram-v2
 
     state "Stopped (paused)" as R1
     R1 : airuntimes DB status = Stopped
-    R1 : airuntime_snapshots DB status = ready
+    R1 : airuntime_snapshots DB status = latest row ready, or none ready
     R1 : CR spec = stopped true, no restore
     R1 : CR status.phase = Stopped
     R1 : Restore pod = none
@@ -653,6 +653,30 @@ stateDiagram-v2
     R6 : Restore pod = Ready
     R6 : SnapshotJob = none
 
+    state "Start rejected" as RV
+    RV : airuntimes DB status = Stopped
+    RV : airuntime_snapshots DB status = ready, kept for the next start
+    RV : CR spec = stopped true, no restore
+    RV : CR status.phase = Stopped
+    RV : Restore pod = none
+    RV : SnapshotJob = Ready, kept
+
+    state "Fresh start accepted" as RN1
+    RN1 : airuntimes DB status = Deploying
+    RN1 : airuntime_snapshots DB status = unchanged, nothing to restore
+    RN1 : CR spec = stopped false, no restore
+    RN1 : CR status.phase = Deploying
+    RN1 : Restore pod = fresh runsc pod with the persistent volume
+    RN1 : SnapshotJob = none
+
+    state "Running fresh" as RN2
+    RN2 : airuntimes DB status = Running
+    RN2 : airuntime_snapshots DB status = unchanged
+    RN2 : CR spec = stopped false, no restore
+    RN2 : CR status.phase = Running
+    RN2 : Restore pod = Ready, no files restored
+    RN2 : SnapshotJob = none
+
     state "CR Failed" as RF1
     RF1 : airuntimes DB status = Deploying
     RF1 : airuntime_snapshots DB status = ready
@@ -677,14 +701,23 @@ stateDiagram-v2
     R5 --> R6 : 5. CR synced to DB, snapshot row deleted (airuntime-service)
     R6 --> [*] : final state = Running (resume succeeded)
 
+    R1 --> RV : V1. POST /start rejected, 400, 404, 500 or 503 (airuntime-service)
+    RV --> [*] : final state = Stopped (start rejected)
+
+    R1 --> RN1 : N1. POST /start with no ready snapshot (airuntime-service)
+    RN1 --> RN2 : N2. pod Ready, CR synced to DB (airuntime-operator, airuntime-service)
+    RN2 --> [*] : final state = Running (fresh, no files restored)
+
     R4 --> RF1 : F1. container failed to start (airuntime-operator)
     RF1 --> RF2 : F2. CR synced to DB, GPU hold released (airuntime-service)
-    RF2 --> [*] : final state = Failed (resume failed)
+    RF2 --> [*] : final state = Failed (restore failed)
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
+    classDef warn fill:#fff8e1,stroke:#f9a825
     class R2,R3,R4,R5,R6 ok
-    class RF1,RF2 fail
+    class RV,RF1,RF2 fail
+    class RN1,RN2 warn
 ```
 
 #### Resume Failures
