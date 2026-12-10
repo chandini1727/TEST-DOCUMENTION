@@ -284,7 +284,7 @@ These are the existing stop errors; pause and resume adds none.
 | `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
 | `500` | `internal_server_error` | The plan check, database update or CR patch fails. | failed to stop GPU Instance |
 
-##### Pause Failures (Asynchronous)
+##### Pause State Diagram
 
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "18px"}}}%%
@@ -373,6 +373,8 @@ stateDiagram-v2
     class S2,S3,S4,S5,S6 ok
     class FJ,F1,F2 fail
 ```
+
+##### Pause Failures (Asynchronous)
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
@@ -499,20 +501,20 @@ created:
        snapshotId: <snapshot_id>
        storageUri: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
        sha256: <recorded-sha256>
+       imageDigest: <image digest recorded at pause>
    ```
 
 4. **Pod Creation (`airuntime-operator`):**
    - Watches `AIRuntime` CR and sees `spec.restore` set.
-   - Rebuilds the pod from the image, compute, env, ports and PVC already in the CR, with the snapshot's `runtime_class` as `runtimeClassName` and the container image pinned to the snapshot's `image_digest`.
-   - Adds `dev.gvisor.internal.restore.fs-image-path`, `ckpt-gate` (`objectRef`, `sha256` from `spec.restore`):
+   - Rebuilds the pod from the compute, env, ports and PVC already in the CR, under the AIRuntime's own gVisor runtime class. A filesystem snapshot can be restored under any runtime class, so the class it was taken under is not needed. The container image is pinned to `spec.restore.imageDigest`, since the RootFS changes apply only on the image they were captured over.
+   - Adds `dev.gvisor.internal.restore.fs-image-path`, `ckpt-gate` (`objectRef`, `sha256` from `spec.restore`, and a `restoreId` unique to this start):
 
    ```yaml
    metadata:
      annotations:
        dev.gvisor.internal.restore.fs-image-path: /var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint
    spec:
-     runtimeClassName: <runtime_class from the snapshot, e.g. runsc-20261109>
-     nodeName: <target-gpu-node>
+     runtimeClassName: <the AIRuntime's gVisor runtime class, e.g. runsc-20261109>
      volumes:
      - name: ckpt-gate
        csi:
@@ -520,17 +522,19 @@ created:
          volumeAttributes:
            objectRef: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
            sha256: <recorded-sha256>
+           restoreId: <snapshot-job-name>-<start time>
    ```
 
-5. **Scheduling (`airuntime-reconciler`):**
-   Schedules the restore pod onto the reserved GPU node (`nodeName`). Phase moves to `Deploying`.
+5. **Scheduling (Kubernetes scheduler):**
+   Places the restore pod on a GPU node of the reserved GPU type that is labelled ready for the gVisor runtime class. Phase moves to `Deploying`.
 
 6. **CSI Snapshot Download:**
-   Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its `sha256`. If the download or the check fails, the driver refuses the mount, kubelet keeps retrying it, and the restore ends as `restore_timeout`.
+   Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<restoreId>/checkpoint/` and verifies its `sha256`. If the download or the check fails, the driver refuses the mount, kubelet keeps retrying it, and the restore ends as `restore_timeout`.
 
 7. **Container Restore & Startup (`runsc`):**
    - `runsc` restores RootFS from `fs-image-path`, attaches the CephFS PVC, and starts the container fresh.
-   - Once `Ready`, phase moves to `Running`, compute billing restarts, and the S3 snapshot and DB record are deleted.
+   - Once `Ready`, `airuntime-operator` sets phase `Running`, deletes the snapshot's `SnapshotJob` (its blob-gc finalizer, run by `sr-operator`, deletes the S3 object) and records `status.restore.completedAt`.
+   - `airuntime-service` syncs `Running` and restarts compute billing, then deletes the snapshot record and clears `spec.restore`.
    - If `runsc` rejects the RootFS image, or the pod is not `Ready` within 10 minutes, the AIRuntime returns to `Stopped`.
 
 #### Resume Flow Diagram
@@ -542,8 +546,8 @@ flowchart LR
 
     subgraph CP["Control Plane (CP)"]
         direction TB
-        AS["airuntime-service"]
-        DB[("airuntime-service DB")]
+        AS["airuntime-service<br/>(API and reconciler)"]
+        DB[("airuntime-service DB<br/>airuntimes,<br/>airuntime_snapshots")]
         INV["inventory-service"]
     end
 
@@ -552,40 +556,46 @@ flowchart LR
         subgraph API["Kubernetes API server"]
             direction TB
             CR["AIRuntime CR<br/>(pauseResumeEnabled = true)"]
+            SJ["SnapshotJob<br/>(from the pause)"]
             RP["Restore pod (runsc)"]
         end
 
         AO["airuntime-operator"]
+        SR["sr-operator"]
 
-        subgraph Node["Target GPU Node"]
+        subgraph Node["GPU node ready for the gVisor class"]
             direction TB
             KL["Restore pod bound to this node<br/>(kubelet prepares volumes,<br/>container not started yet)"]
-            subgraph CSIPOD["Checkpoint CSI driver<br/>(DaemonSet pod running on this node)"]
+            subgraph CSIPOD["Checkpoint CSI driver<br/>(DaemonSet pod on this node)"]
                 CSI["download snapshot from S3,<br/>verify sha256"]
             end
-            R10["gVisor restores filesystem<br/>(fs-image-path)"]
-            R11["Container starts from entrypoint<br/>(fresh processes, fresh GPU context,<br/>CephFS PVC attached)"]
-            KL -->|"8. before container start,<br/>kubelet calls CSI driver"| CSI
-            CSI -->|"10. snapshot ready,<br/>container can start"| R10
-            R10 -->|"11"| R11
+            R10["gVisor restores the RootFS<br/>(fs-image-path)"]
+            R11["Container starts from its entrypoint<br/>(fresh processes, fresh GPU context,<br/>CephFS PVC attached)"]
+            KL -->|"9. before container start,<br/>kubelet calls the CSI driver"| CSI
+            CSI -->|"11. snapshot in place"| R10
+            R10 -->|"12"| R11
         end
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    U -->|"1. POST /start (resume request)"| AS
-    AS -->|"2. verify Stopped, load GPU config<br/>+ snapshot URI & sha256"| DB
-    AS -->|"3. reserve matching GPU"| INV
-    AS -->|"4. patch AIRuntime CR:<br/>stopped = false, spec.restore<br/>(returns 202 Pending)"| CR
-    CR -->|"5. operator watches,<br/>sees spec.restore"| AO
-    AO -->|"6. create restore pod from CR<br/>(runsc, GPU claim, PVC,<br/>fs-image-path, ckpt-gate)"| RP
-    RP -->|"7. pod bound to<br/>target GPU node"| KL
-    S3 -->|"9. download snapshot"| CSI
-    R11 -->|"12. pod Ready"| AO
-    AO -->|"13. phase Running"| CR
-    CR -->|"14. status sync: Running,<br/>resume compute billing"| AS
-    AS -->|"15. delete snapshot from S3"| S3
-    AS -->|"16. delete snapshot record"| DB
+    U -->|"1. POST /start (resume)"| AS
+    AS -->|"2. read the Stopped row and the<br/>latest snapshot (ready)"| DB
+    AS -->|"3. reserve a GPU"| INV
+    AS -->|"4. airuntimes = Pending,<br/>snapshot resumed_by set"| DB
+    AS -->|"5. patch CR: stopped = false,<br/>spec.restore (snapshotId, storageUri,<br/>sha256, imageDigest), returns 202 Pending"| CR
+    CR -->|"6. sees spec.restore"| AO
+    AO -->|"7. create restore pod: own gVisor class,<br/>snapshot image digest, GPU claim, PVC,<br/>fs-image-path, ckpt-gate"| RP
+    RP -->|"8. scheduler binds the pod<br/>to a ready GPU node"| KL
+    S3 -->|"10. download snapshot"| CSI
+    R11 -->|"13. pod Ready"| AO
+    AO -->|"14. phase Running,<br/>status.restore.completedAt"| CR
+    AO -->|"15. delete SnapshotJob"| SJ
+    SJ -->|"16. blob-gc finalizer"| SR
+    SR -->|"17. delete snapshot object"| S3
+    CR -->|"18. reconciler syncs Running,<br/>resumes compute billing"| AS
+    AS -->|"19. delete snapshot record"| DB
+    AS -->|"20. clear spec.restore"| CR
 ```
 
 #### Resume Failures
