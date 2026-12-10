@@ -295,8 +295,8 @@ Every state shows the same five lines, in this order:
 | Line | What it is | Who writes it |
 |---|---|---|
 | `user sees` | The `status` (and `reason`) the API returns to the user | `airuntime-service`, from the `airuntimes` row |
-| `airuntimes` | The AIRuntime's row in Postgres | `airuntime-service` |
-| `snapshot row` | This pause's row in `airuntime_snapshots` | `airuntime-service` |
+| `airuntimes DB status` | `status` of the AIRuntime's row in the `airuntimes` database table | `airuntime-service` |
+| `airuntime_snapshots DB status` | `status` of this pause's row in the `airuntime_snapshots` database table | `airuntime-service` |
 | `CR` | The AIRuntime custom resource in the cluster | `airuntime-operator` (phase), `airuntime-service` (stop request) |
 | `SnapshotJob` | The capture job on the GPU node | `airuntime-operator` creates it, `sr-operator` runs it |
 
@@ -310,57 +310,57 @@ stateDiagram-v2
 
     state "1. Running" as S1
     S1 : user sees = Running
-    S1 : airuntimes = Running
-    S1 : snapshot row = none
+    S1 : airuntimes DB status = Running
+    S1 : airuntime_snapshots DB status = none
     S1 : CR = Running
     S1 : SnapshotJob = none
 
     state "2. Stop accepted" as S2
     S2 : user sees = Stopping
-    S2 : airuntimes = Stopping
-    S2 : snapshot row = pending
+    S2 : airuntimes DB status = Stopping
+    S2 : airuntime_snapshots DB status = pending
     S2 : CR = stop requested
     S2 : SnapshotJob = none
 
     state "3. SnapshotJob created" as S3
     S3 : user sees = Stopping
-    S3 : airuntimes = Stopping
-    S3 : snapshot row = pending
+    S3 : airuntimes DB status = Stopping
+    S3 : airuntime_snapshots DB status = pending
     S3 : CR = Stopping
     S3 : SnapshotJob = Pending
 
     state "4. Capturing and uploading" as S4
     S4 : user sees = Stopping
-    S4 : airuntimes = Stopping
-    S4 : snapshot row = pending
+    S4 : airuntimes DB status = Stopping
+    S4 : airuntime_snapshots DB status = pending
     S4 : CR = Stopping
     S4 : SnapshotJob = Running
 
     state "5. Snapshot stored" as S5
     S5 : user sees = Stopping
-    S5 : airuntimes = Stopping
-    S5 : snapshot row = ready
+    S5 : airuntimes DB status = Stopping
+    S5 : airuntime_snapshots DB status = ready
     S5 : CR = Stopping
     S5 : SnapshotJob = Ready
 
     state "6. Stopped" as S6
     S6 : user sees = Stopped
-    S6 : airuntimes = Stopped
-    S6 : snapshot row = ready
+    S6 : airuntimes DB status = Stopped
+    S6 : airuntime_snapshots DB status = ready
     S6 : CR = Stopped
     S6 : SnapshotJob = Ready, kept for resume
 
     state "F1. Pause failed" as F1
     F1 : user sees = Stopping
-    F1 : airuntimes = Stopping
-    F1 : snapshot row = pending
+    F1 : airuntimes DB status = Stopping
+    F1 : airuntime_snapshots DB status = pending
     F1 : CR = Running, PauseFailed
     F1 : SnapshotJob = deleted
 
     state "F2. Running with error" as F2
     F2 : user sees = Running, with the error
-    F2 : airuntimes = Running, reason = error
-    F2 : snapshot row = failed
+    F2 : airuntimes DB status = Running, reason = error
+    F2 : airuntime_snapshots DB status = failed
     F2 : CR = Running, stop withdrawn
     F2 : SnapshotJob = none
 
