@@ -286,36 +286,6 @@ These are the existing stop errors; pause and resume adds none.
 
 ##### Pause Failures (Asynchronous)
 
-A pause can still fail after `POST /stop` is accepted. The workload keeps running during
-the capture, so when a pause fails, the AIRuntime goes back to `Running` on the same pod
-and GPU.
-
-Three components move a pause along, and they only talk through the AIRuntime CR, the
-`SnapshotJob` and the database:
-
-- **`airuntime-service`** handles `POST /stop`: it writes the database and sets
-  `spec.stopped` on the CR. Its reconciler then reads the CR every pass and copies what
-  the operator wrote into the database. The API returns the `airuntimes` row, so the
-  database is what the user sees.
-- **`airuntime-operator`** watches the CR. It writes `status.phase` and `status.snapshot`,
-  creates the `SnapshotJob`, and deletes the pod and GPU claim.
-- **`sr-operator`** on the GPU node runs the `SnapshotJob`: capture, upload, then `Ready`
-  or `Failed`.
-
-Every state shows the same five lines:
-
-| Line | What it is | Written by |
-|---|---|---|
-| `airuntimes DB status` | `status` of the AIRuntime's row in the `airuntimes` table | `airuntime-service` |
-| `airuntime_snapshots DB status` | `status` of this pause's row in the `airuntime_snapshots` table | `airuntime-service` |
-| `CR spec.stopped` | The stop request on the AIRuntime CR | `airuntime-service` |
-| `CR status.phase` | The AIRuntime's phase on the CR | `airuntime-operator` |
-| `SnapshotJob` | The capture job's phase | `airuntime-operator` creates it, `sr-operator` runs it |
-
-Each arrow is one step, numbered in order, with the component that does it in
-parentheses. Steps 1 to 5 are a pause that succeeds (green). Steps F1 to F3 are a pause
-that fails and leaves the AIRuntime running (red).
-
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "18px"}}}%%
 stateDiagram-v2
@@ -383,31 +353,17 @@ stateDiagram-v2
     S3 --> S4 : 3. capture started (sr-operator)
     S4 --> S5 : 4. job Ready, pod and GPU deleted (airuntime-operator)
     S5 --> S6 : 5. CR synced to DB (airuntime-service)
-    S6 --> [*] : POST /start, see Resume Flow
+    S6 --> [*]
 
     S4 --> F1 : F1. job Failed or timeout (sr-operator, airuntime-operator)
     F1 --> F2 : F2. CR synced to DB, stop withdrawn (airuntime-service)
-    F2 --> S2 : F3. POST /stop again (airuntime-service)
+    F2 --> [*]
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
     class S2,S3,S4,S5,S6 ok
     class F1,F2 fail
 ```
-
-In step 5, `airuntime-service` also stops compute billing and releases the GPU hold. In
-step F2 it also emails the organization owners once and writes a `GPU Pause Failed`
-audit entry. `failure_reason` is one of `checkpoint_failed`, `empty_capture`,
-`interrupted`, `store_failed` or `timeout`.
-
-What the next request does in each state:
-
-| State | `POST /stop` | `POST /start` | `DELETE` |
-|---|---|---|---|
-| Running | Starts a pause: `202`, a new `pending` snapshot row | `202`, nothing to do: already running | Deletes the AIRuntime and its snapshot rows |
-| Stopping (capturing, uploading or saved) | `202`, nothing to do: the pause is already running | `400 invalid_status`: cannot start while `Stopping` | Deletes the AIRuntime and its snapshot rows |
-| Stopped (paused) | `202`, nothing to do: already stopped | Resumes from the `ready` snapshot | Deletes the AIRuntime, its snapshot rows and the stored snapshot |
-| Running with the error shown | Starts a new pause: `reason` is cleared, a new `pending` row is created, and the `failed` row is kept | `202`, nothing to do: already running | Deletes the AIRuntime and its snapshot rows |
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
@@ -447,25 +403,6 @@ The email uses the existing GPU AI Instance failure template:
 | Subject and headline | GPU AI Instance Stop Failed |
 | Summary | We could not stop your GPU AI Instance '`<name>`'. It is still running and compute charges continue. |
 | Reason | The message from the table above |
-
-##### Stop Without a Snapshot
-
-The stop is withdrawn only when a live capture fails. When there is no running gVisor
-container to capture, withdrawing it would keep the pod and GPU, and every later stop would
-be withdrawn the same way. So `airuntime-operator` stops the AIRuntime as a stop without
-pause and resume does, without a snapshot:
-
-| Case | When it occurs |
-|---|---|
-| No pod | The pod was evicted or its node was lost. |
-| Container not running | The container is in `CrashLoopBackOff` or waiting to start, or the pod is being deleted. |
-| Wrong runtime class | The pod does not run under the AIRuntime's gVisor runtime class. |
-| Invalid snapshot id | `spec.pauseSnapshotId` is not a snapshot id. |
-
-The pod and GPU claim are deleted and the AIRuntime goes to `Stopped`; compute billing
-stops. The snapshot record is marked `failed` with `checkpoint_failed`. This is not a pause
-failure: `reason` is not set, no email is sent and no audit entry is written. The next start
-restores the latest `ready` snapshot, if there is one.
 
 ##### Pause Failure Sequence
 
