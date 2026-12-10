@@ -290,64 +290,101 @@ A pause can still fail after `POST /stop` is accepted. The workload keeps runnin
 the capture, so when a pause fails, the AIRuntime goes back to `Running` on the same pod
 and GPU.
 
-The diagram follows one `POST /stop` from the user to the end of the pause, through every
-component, and shows what each one writes: the `airuntimes` and `airuntime_snapshots`
-rows, the AIRuntime CR and the `SnapshotJob`. The green branch is a pause that succeeds,
-the red branch a pause that fails.
+Each state is the AIRuntime as the user sees it, with a note listing what is stored
+while it is in that state: the `airuntimes` row, the `airuntime_snapshots` row, the
+AIRuntime CR and the `SnapshotJob`. Each transition reads **event / action**: what
+happened, then what each component does in response. The green states are a pause that
+succeeds; the red states are a pause that fails and leaves the AIRuntime running.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant AS as airuntime-service<br/>(API and reconciler)
-    participant DB as Postgres<br/>(airuntimes, airuntime_snapshots)
-    participant OP as airuntime-operator<br/>(AIRuntime CR)
-    participant SR as sr-operator<br/>(on the GPU node)
-    participant S3
+stateDiagram-v2
+    direction LR
 
-    Note over DB: airuntimes.status = Running<br/>pod and GPU allocated, compute billed
+    state "Running" as Running
+    state "Stopping<br/>pause requested" as Requested
+    state "Stopping<br/>capturing the RootFS" as Capturing
+    state "Stopping<br/>uploading to S3" as Uploading
+    state "Stopping<br/>releasing pod and GPU" as Releasing
+    state "Stopped<br/>(paused)" as Stopped
+    state "Pause failed" as PauseFailed
+    state "Running<br/>failure shown in reason" as RunningError
 
-    User->>AS: POST /stop
-    AS->>DB: airuntimes.status = Stopping, reason = NULL
-    AS->>DB: insert airuntime_snapshots row<br/>status = pending, snapshot_type = filesystem
-    AS->>OP: patch CR spec.stopped = true<br/>spec.pauseSnapshotId = row id
-    AS-->>User: 202, status = Stopping
+    [*] --> Running
 
-    OP->>OP: CR phase = Stopping<br/>status.snapshot = id, jobName, startedAt, imageDigest
-    OP->>SR: create SnapshotJob<br/>container, node, runtime class, capturePaths = /
-    Note over OP: pause deadline is 10 minutes from startedAt
-    SR->>SR: SnapshotJob phase = Running
-    SR->>SR: write the marker, then runsc fscheckpoint of /<br/>the workload keeps running
+    Running --> Requested : POST /stop<br/>/ airuntime-service sets Stopping,<br/>inserts a pending snapshot row,<br/>patches CR spec.stopped = true, returns 202
+    Requested --> Capturing : airuntime-operator sees spec.stopped<br/>/ creates the SnapshotJob,<br/>sr-operator starts runsc fscheckpoint
+    Capturing --> Uploading : capture holds the RootFS<br/>/ sr-operator uploads to S3
+    Uploading --> Releasing : SnapshotJob Ready<br/>/ airuntime-operator copies storageUri,<br/>size and sha256 to the CR, deletes pod and GPU claim
+    Releasing --> Stopped : CR phase Stopped<br/>/ airuntime-service marks the row ready,<br/>sets Stopped, stops billing, releases the GPU hold
+    Stopped --> [*] : POST /start<br/>/ resume (see Resume Flow)
 
-    alt Pause succeeds
-        rect rgb(232, 245, 233)
-            SR->>S3: upload the snapshot
-            SR->>SR: SnapshotJob phase = Ready<br/>storageUri, sizeBytes, sha256, capturedPaths
-            OP->>OP: check capturedPaths holds /<br/>copy storageUri, sizeBytes, sha256 to status.snapshot
-            OP->>OP: delete the pod and the GPU claim<br/>CR phase = Stopped
-            AS->>OP: reconciler reads the CR
-            AS->>DB: airuntime_snapshots.status = ready<br/>storage_uri, size_bytes, sha256, image_digest
-            AS->>DB: airuntimes.status = Stopped, stopped_at set
-            AS->>AS: stop compute billing, release the GPU hold
-            Note over DB: airuntimes = Stopped<br/>airuntime_snapshots = ready, kept for resume
-            Note over User,AS: Next request, POST /start, resumes from the ready snapshot
-        end
-    else Pause fails
-        rect rgb(253, 236, 234)
-            SR->>SR: capture or upload fails<br/>SnapshotJob phase = Failed with failureReason<br/>partial capture removed
-            Note over OP: or no Ready within 10 minutes = timeout
-            OP->>SR: delete the SnapshotJob
-            OP->>OP: status.snapshot.failureReason and failedAt set<br/>PauseFailed condition, CR phase = Running<br/>pod and GPU kept, compute still billed
-            AS->>OP: reconciler reads the CR
-            AS->>OP: patch CR spec.stopped = false<br/>the stop is withdrawn
-            AS->>AS: audit entry GPU Pause Failed
-            AS->>DB: airuntime_snapshots.status = failed<br/>failure_reason set
-            AS->>User: email the org owners once
-            AS->>DB: airuntimes.status = Running<br/>reason = failure message, stopped_at = NULL
-            Note over DB: airuntimes = Running with the error in reason<br/>airuntime_snapshots = failed
-            Note over User,AS: Next request, POST /stop, clears reason and creates a new pending row
-        end
-    end
+    Capturing --> PauseFailed : SnapshotJob Failed (checkpoint_failed,<br/>empty_capture, interrupted) or timeout<br/>/ airuntime-operator deletes the job, CR back to Running
+    Uploading --> PauseFailed : SnapshotJob Failed (store_failed) or timeout<br/>/ airuntime-operator deletes the job, CR back to Running
+    PauseFailed --> RunningError : airuntime-service syncs the failure<br/>/ withdraws the stop, marks the row failed,<br/>emails the org owners, sets Running with reason
+    RunningError --> Requested : next POST /stop<br/>/ reason cleared, a new pending row
+
+    note right of Running
+        airuntimes = Running, reason = NULL
+        airuntime_snapshots = no row for this pause
+        CR = Running
+        pod and GPU allocated, compute billed
+    end note
+
+    note right of Requested
+        airuntimes = Stopping, reason = NULL
+        airuntime_snapshots = pending
+        CR = Stopping, spec.pauseSnapshotId = row id
+        SnapshotJob = not created yet
+    end note
+
+    note right of Capturing
+        airuntimes = Stopping
+        airuntime_snapshots = pending
+        CR = Stopping, status.snapshot.startedAt set
+        SnapshotJob = Running, workload keeps running
+    end note
+
+    note right of Uploading
+        airuntimes = Stopping
+        airuntime_snapshots = pending
+        CR = Stopping
+        SnapshotJob = Running
+    end note
+
+    note right of Releasing
+        airuntimes = Stopping
+        airuntime_snapshots = pending
+        CR = Stopping, status.snapshot.storageUri set
+        SnapshotJob = Ready
+    end note
+
+    note right of Stopped
+        airuntimes = Stopped, stopped_at set
+        airuntime_snapshots = ready with storage_uri,
+        size_bytes, sha256, image_digest
+        CR = Stopped, SnapshotJob = Ready, kept for resume
+        GPU released, compute not billed
+    end note
+
+    note right of PauseFailed
+        airuntimes = Stopping
+        airuntime_snapshots = pending
+        CR = Running, PauseFailed condition,
+        status.snapshot.failureReason set
+        SnapshotJob = deleted, partial capture removed
+    end note
+
+    note right of RunningError
+        airuntimes = Running, reason = failure message
+        airuntime_snapshots = failed, failure_reason set
+        CR = Running, spec.stopped = false
+        same pod and GPU, compute billed
+    end note
+
+    classDef ok fill:#e8f5e9,stroke:#2e7d32
+    classDef fail fill:#fdecea,stroke:#c62828
+    class Releasing,Stopped ok
+    class PauseFailed,RunningError fail
 ```
 
 What the next request does in each state:
