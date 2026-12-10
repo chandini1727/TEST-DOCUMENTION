@@ -653,14 +653,6 @@ stateDiagram-v2
     R6 : Restore pod = Ready
     R6 : SnapshotJob = none
 
-    state "Start rejected" as RV
-    RV : airuntimes DB status = Stopped
-    RV : airuntime_snapshots DB status = ready, kept for the next start
-    RV : CR spec = stopped true, no restore
-    RV : CR status.phase = Stopped
-    RV : Restore pod = none
-    RV : SnapshotJob = Ready, kept
-
     state "Fresh start accepted" as RN1
     RN1 : airuntimes DB status = Deploying
     RN1 : airuntime_snapshots DB status = unchanged, nothing to restore
@@ -701,9 +693,6 @@ stateDiagram-v2
     R5 --> R6 : 5. CR synced to DB, snapshot row deleted (airuntime-service)
     R6 --> [*] : final state = Running (resume succeeded)
 
-    R1 --> RV : V1. POST /start rejected, 400, 404, 500 or 503 (airuntime-service)
-    RV --> [*] : final state = Stopped (start rejected)
-
     R1 --> RN1 : N1. POST /start, no ready snapshot or snapshot_unsupported (airuntime-service)
     RN1 --> RN2 : N2. pod Ready, CR synced to DB (airuntime-operator, airuntime-service)
     RN2 --> [*] : final state = Running (fresh, no files restored)
@@ -716,7 +705,7 @@ stateDiagram-v2
     classDef fail fill:#fdecea,stroke:#c62828
     classDef warn fill:#fff8e1,stroke:#f9a825
     class R2,R3,R4,R5,R6 ok
-    class RV,RF1,RF2 fail
+    class RF1,RF2 fail
     class RN1,RN2 warn
 ```
 
