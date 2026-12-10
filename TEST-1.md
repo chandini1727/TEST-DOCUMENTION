@@ -390,7 +390,7 @@ For all five failures:
 2. The partial capture is deleted.
 3. The existing pod keeps running and the GPU stays allocated; compute is still charged.
 4. The AIRuntime status returns to `Running`.
-5. Once `airuntime-service` syncs the failure, the stop is withdrawn, the error message is set in `reason`, the organization owners are emailed once and a `GPU Pause Failed` audit entry is written.
+5. Once `airuntime-service` syncs the failure, the stop is withdrawn, the error message is set in `reason`, the organization owners are emailed once and a `GPU Stop Failed` audit entry is written.
 6. The message stays in `reason` until the user stops the AIRuntime again; that stop clears it.
 
 The message is returned in the existing `reason` field of the AIRuntime response, so
@@ -662,7 +662,7 @@ stateDiagram-v2
     RN1 : SnapshotJob = none
 
     state "Running fresh" as RN2
-    RN2 : airuntimes DB status = Running, reason set if snapshot_unsupported
+    RN2 : airuntimes DB status = Running, reason = message
     RN2 : airuntime_snapshots DB status = unchanged
     RN2 : CR spec = stopped false, no restore
     RN2 : CR status.phase = Running
@@ -693,7 +693,7 @@ stateDiagram-v2
     R5 --> R6 : 5. CR synced to DB, snapshot row deleted (airuntime-service)
     R6 --> [*] : final state = Running (resume succeeded)
 
-    R1 --> RN1 : N1. POST /start, no ready snapshot or snapshot_unsupported (airuntime-service)
+    R1 --> RN1 : N1. POST /start, snapshot_not_found or snapshot_unsupported (airuntime-service)
     RN1 --> RN2 : N2. pod Ready, CR synced to DB (airuntime-operator, airuntime-service)
     RN2 --> [*] : final state = Running (fresh, no files restored)
 
@@ -744,28 +744,26 @@ error body:
 | HTTP Status | Error Code | When it occurs | Message shown to the user |
 |---|---|---|---|
 | `400` | `invalid_status` | The AIRuntime is not `Stopped`, `Killed` or `Preempted`, or its status changed during the request. | cannot start a GPU Instance in status `<status>` |
-| `400` | `invalid_plan_id` | The AIRuntime's plan is no longer active. | the GPU Instance plan is no longer active |
 | `400` | `insufficient_resources` | The organization's credits cannot cover one hour. | Your available credits are too low to run this deployment for 1 hour. Please add credits to continue. |
 | `400` | `insufficient_resources` | No GPU of the AIRuntime's type is free in the region. | No GPUs available in the selected region |
-| `400` | `insufficient_resources` | No GPU node in the region is ready for the gVisor runtime class. | No GPUs that support pause and resume are available in the selected region |
-| `400` | `invalid_config_id` | The GPU configuration is no longer offered for GPU Instances. | The selected GPU configuration is not available for GPU Instances |
 | `404` | `not_found` | The AIRuntime does not exist in the project. | airuntime not found |
-| `503` | `service_unavailable` | Which nodes are ready for the gVisor runtime class is still being checked. | Pause and resume support in the region is being checked; try again shortly |
 | `503` | `service_unavailable` | GPU availability is being refreshed. | GPU availability is being refreshed; try again shortly |
-| `503` | `service_unavailable` | The GPU hold came back pinned to a node, which a pause-enabled runtime must not have. | GPUs that support pause and resume could not be reserved; try again shortly |
 | `500` | `internal_server_error` | Reading the AIRuntime or its snapshot, the plan or funds check, the database update or the CR patch fails. | failed to start GPU Instance |
+
+These are the main cases; the other existing start errors behave the same way.
 
 ##### Snapshot Unavailable (Synchronous)
 
 `airuntime-service` restores only the AIRuntime's latest snapshot, and only when it is
 `ready`. When the snapshot cannot be restored, the request is not rejected: it is accepted
 with `202`, `spec.restore` is not set, and the AIRuntime starts with a fresh `runsc` pod and
-its persistent volume.
+its persistent volume. The message is set in `reason` and emailed to the user who started
+the AIRuntime.
 
-| Case | When it occurs | Shown to the user |
+| Case | When it occurs | Message shown to the user |
 |---|---|---|
-| `snapshot_unsupported` | The latest snapshot is `ready`, but its `snapshot_type` is not one this release can restore. | Set in `reason` and emailed to the user who resumed: "The saved files could not be restored. The instance started fresh with its persistent volume." |
-| No snapshot | There is no `ready` snapshot to restore: the AIRuntime was never paused, its latest stop stored no snapshot, or its snapshot was already restored. An older `ready` snapshot is never restored instead, because it is missing the files changed after it. | Nothing: there are no saved files to lose, so this is a plain start. |
+| `snapshot_unsupported` | The latest snapshot is `ready`, but its `snapshot_type` is not one this release can restore. | Start could not restore the instance's saved files. The instance started fresh with its persistent volume. |
+| `snapshot_not_found` | There is no `ready` snapshot: the AIRuntime's last stop saved no files, or its saved files were already restored. An older `ready` snapshot is never used, because it is missing the files changed after it. | Start found no saved files for the instance. The instance started fresh with its persistent volume. |
 
 ##### Restore Failures (Asynchronous)
 
@@ -789,7 +787,7 @@ For both errors:
 4. The snapshot record stays `ready`, and the `SnapshotJob` and the S3 object are kept, so
    the next `POST /start` tries the restore again.
 5. `airuntime-service` emails the user who resumed (`resumed_by`) and writes a
-   `GPU Restore Failed` audit entry.
+   `GPU Start Failed` audit entry.
 6. The message stays in `reason` until the user starts the AIRuntime again.
 
 The message is returned in the existing `reason` field, so `GET` and `List` show it with no
@@ -1127,10 +1125,10 @@ work.
 | Case | Event type | Description |
 |---|---|---|
 | `POST /stop` accepted | `GPU Stopped` (existing) | Stopped GPU instance (`<name>`) |
-| Pause failed (any of the pause failures) | `GPU Pause Failed` (new) | GPU instance (`<name>`) could not be paused: `<failure_reason>`. It is still running. |
+| Pause failed (any of the pause failures) | `GPU Stop Failed` (new) | Failed to stop GPU instance (`<name>`): `<failure_reason>`. It is still running. |
 | `POST /start` accepted | `GPU Started` (existing) | Started GPU instance (`<name>`) |
-| Snapshot unavailable (`snapshot_unsupported`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `snapshot_unsupported`. It started fresh with its persistent volume. |
-| Restore failed (`restore_failed`, `restore_timeout`) | `GPU Restore Failed` (new) | GPU instance (`<name>`) could not be restored from its snapshot: `<failure_reason>`. It is stopped. |
+| `POST /start` accepted, snapshot not restored (`snapshot_not_found`, `snapshot_unsupported`) | `GPU Started` (existing) | Started GPU instance (`<name>`) without its saved files: `<failure_reason>`. It started fresh with its persistent volume. |
+| Restore failed (`restore_failed`, `restore_timeout`) | `GPU Start Failed` (new) | Failed to start GPU instance (`<name>`): `<failure_reason>`. It is stopped. |
 
 ---
 
