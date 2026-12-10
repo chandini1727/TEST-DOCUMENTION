@@ -614,15 +614,15 @@ stateDiagram-v2
     R1 : SnapshotJob = Ready
 
     state "Start accepted" as R2
-    R2 : airuntimes DB status = Pending
+    R2 : airuntimes DB status = Deploying
     R2 : airuntime_snapshots DB status = ready, resumed_by set
     R2 : CR spec = stopped false, restore set
-    R2 : CR status.phase = Pending
+    R2 : CR status.phase = Deploying
     R2 : Restore pod = none
     R2 : SnapshotJob = Ready
 
     state "Restore pod created" as R3
-    R3 : airuntimes DB status = Pending
+    R3 : airuntimes DB status = Deploying
     R3 : airuntime_snapshots DB status = ready
     R3 : CR spec = stopped false, restore set
     R3 : CR status.phase = Deploying
@@ -673,7 +673,7 @@ stateDiagram-v2
     R1 --> R2 : 1. POST /start (airuntime-service)
     R2 --> R3 : 2. restore pod created (airuntime-operator)
     R3 --> R4 : 3. snapshot downloaded and verified, RootFS restored (CSI driver, gVisor)
-    R4 --> R5 : 4. pod Ready, SnapshotJob deleted (airuntime-operator, sr-operator)
+    R4 --> R5 : 4. pod Ready, SnapshotJob deleted (airuntime-operator), S3 object deleted (sr-operator)
     R5 --> R6 : 5. CR synced to DB, snapshot row deleted (airuntime-service)
     R6 --> [*] : final state = Running (resume succeeded)
 
