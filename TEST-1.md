@@ -290,65 +290,101 @@ A pause can still fail after `POST /stop` is accepted. The workload keeps runnin
 the capture, so when a pause fails, the AIRuntime goes back to `Running` on the same pod
 and GPU.
 
-Each state lists only what changes at that step. The user sees the `airuntimes` status
-and `reason`. States 1 to 6 are a pause that succeeds; F1 and F2 are a pause that fails.
+Every state shows the same five lines, in this order:
+
+| Line | What it is | Who writes it |
+|---|---|---|
+| `user sees` | The `status` (and `reason`) the API returns to the user | `airuntime-service`, from the `airuntimes` row |
+| `airuntimes` | The AIRuntime's row in Postgres | `airuntime-service` |
+| `snapshot row` | This pause's row in `airuntime_snapshots` | `airuntime-service` |
+| `CR` | The AIRuntime custom resource in the cluster | `airuntime-operator` (phase), `airuntime-service` (stop request) |
+| `SnapshotJob` | The capture job on the GPU node | `airuntime-operator` creates it, `sr-operator` runs it |
+
+States 1 to 6 are a pause that succeeds. F1 and F2 are a pause that fails. Each arrow
+names the event and, in parentheses, the component that causes it.
 
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "13px"}}}%%
+%%{init: {"themeVariables": {"fontSize": "18px"}}}%%
 stateDiagram-v2
-    direction TB
+    direction LR
 
     state "1. Running" as S1
+    S1 : user sees = Running
     S1 : airuntimes = Running
-    S1 : no snapshot row
+    S1 : snapshot row = none
+    S1 : CR = Running
+    S1 : SnapshotJob = none
 
     state "2. Stop accepted" as S2
+    S2 : user sees = Stopping
     S2 : airuntimes = Stopping
     S2 : snapshot row = pending
-    S2 : CR spec.stopped = true
+    S2 : CR = stop requested
+    S2 : SnapshotJob = none
 
     state "3. SnapshotJob created" as S3
+    S3 : user sees = Stopping
+    S3 : airuntimes = Stopping
+    S3 : snapshot row = pending
     S3 : CR = Stopping
     S3 : SnapshotJob = Pending
 
-    state "4. Capturing" as S4
+    state "4. Capturing and uploading" as S4
+    S4 : user sees = Stopping
+    S4 : airuntimes = Stopping
+    S4 : snapshot row = pending
+    S4 : CR = Stopping
     S4 : SnapshotJob = Running
-    S4 : workload keeps running
 
     state "5. Snapshot stored" as S5
-    S5 : SnapshotJob = Ready
+    S5 : user sees = Stopping
+    S5 : airuntimes = Stopping
     S5 : snapshot row = ready
+    S5 : CR = Stopping
+    S5 : SnapshotJob = Ready
 
     state "6. Stopped" as S6
+    S6 : user sees = Stopped
     S6 : airuntimes = Stopped
-    S6 : GPU released, billing stopped
+    S6 : snapshot row = ready
+    S6 : CR = Stopped
+    S6 : SnapshotJob = Ready, kept for resume
 
     state "F1. Pause failed" as F1
-    F1 : SnapshotJob deleted
-    F1 : CR = Running
+    F1 : user sees = Stopping
+    F1 : airuntimes = Stopping
+    F1 : snapshot row = pending
+    F1 : CR = Running, PauseFailed
+    F1 : SnapshotJob = deleted
 
     state "F2. Running with error" as F2
+    F2 : user sees = Running, with the error
     F2 : airuntimes = Running, reason = error
     F2 : snapshot row = failed
-    F2 : stop withdrawn, owners emailed
+    F2 : CR = Running, stop withdrawn
+    F2 : SnapshotJob = none
 
     [*] --> S1
-    S1 --> S2 : POST /stop
-    S2 --> S3 : operator creates job
-    S3 --> S4 : sr-operator starts capture
-    S4 --> S5 : upload done
-    S5 --> S6 : pod and GPU deleted
-    S6 --> [*] : POST /start
+    S1 --> S2 : POST /stop (airuntime-service)
+    S2 --> S3 : job created (airuntime-operator)
+    S3 --> S4 : capture started (sr-operator)
+    S4 --> S5 : upload done (sr-operator)
+    S5 --> S6 : pod and GPU deleted (airuntime-operator)
+    S6 --> [*] : POST /start, see Resume Flow
 
-    S4 --> F1 : job failed or timeout
-    F1 --> F2 : service syncs failure
-    F2 --> S2 : POST /stop again
+    S4 --> F1 : job failed or timeout (sr-operator)
+    F1 --> F2 : failure synced (airuntime-service)
+    F2 --> S2 : POST /stop again (airuntime-service)
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
     class S6 ok
     class F1,F2 fail
 ```
+
+In state 6, `airuntime-service` also stops compute billing and releases the GPU hold.
+In F2 it also emails the organization owners once and writes a `GPU Pause Failed`
+audit entry. Through all of states 2 to 5 and F1, the workload keeps running on its GPU.
 
 What the next request does in each state:
 
