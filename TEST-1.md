@@ -96,12 +96,6 @@ runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
 | `--direct` | Writes `multitar.img` with `O_DIRECT` when the scratch filesystem supports it, so the capture does not fill the container's page cache while the workload runs. |
 | `--leave-running` | The workload keeps running on the GPU during the capture. If anything fails, the runtime is untouched. |
 
-Just before the capture, `sr-agent` writes an empty marker file, `/.neev-capture-marker`, in the
-container with `runsc exec /bin/sh`. `runsc fscheckpoint` can exit cleanly having captured
-nothing, so a capture without the marker fails as `empty_capture`. An image without
-`/bin/sh`, or with a read-only root, cannot take the marker; it is captured without one, and
-an empty capture is then accepted. The marker is removed from the container after the capture.
-
 ---
 
 ### Pause Flow
@@ -1169,8 +1163,6 @@ The infrastructure requirements needed on GPU nodes running pausable runtimes
 
 | Rejected Approach | Why It Was Rejected |
 |---|---|
-| **New `/pause` and `/resume` endpoints** | - Two lifecycle pairs that both release the GPU and keep the PVC would confuse users and clients.<br/>- Whether a runtime pauses or stops is decided at create time, so the existing `/stop` and `/start` can carry pause and resume. |
-| **Pause and resume (gVisor) for every runtime** | - Some workloads are slower or do not run under gVisor.<br/>- Users who do not need pause and resume should not pay that cost. |
 | **Full Memory + CUDA Checkpoint (`cuda-checkpoint` + `runsc checkpoint`)** | - **Snapshot size:** produces **18–39 GB** archives (slow upload/storage) vs **46–164 MB** compressed for a filesystem snapshot.<br/>- **GPU memory cap:** practical uploads require a ~5 GB VRAM limit, excluding almost every inference server.<br/>- **Template-specific steps:** vLLM requires `/pause` + `/sleep` before capture and `/wake_up` + `/resume` on restore.<br/>- **Node/GPU coupling:** requires `cuda-checkpoint` on every node and pod, plus matching GPU model and driver on resume. |
 | **vLLM & Triton Weight Offload via PVC** | - Works only for templates with an unload API.<br/>- Still needs `cuda-checkpoint` and a matching GPU and driver.<br/>- Still reloads weights on resume, which the filesystem snapshot also does, for every template. |
 | **Re-downloading Models from Central S3 (`validated-models`)** | - Applies only to models from the platform library.<br/>- Same `cuda-checkpoint` and same-GPU requirements as above. |
