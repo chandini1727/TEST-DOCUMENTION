@@ -773,8 +773,8 @@ back to `Stopped`, not `Failed`, so the user can start it again. The error is sh
 
 | Error | When it occurs | Message shown to the user |
 |---|---|---|
-| `restore_failed` | `runsc` rejects the RootFS image, or the restored container fails to start: it waits in `StartError`, `RunContainerError` or `CrashLoopBackOff`, or exits with an error. | Resume failed: the saved files could not be restored. The instance is stopped. Try starting it again. |
-| `restore_timeout` | The restore pod is not `Ready` within 10 minutes of the start, for example because the checkpoint CSI driver cannot download the snapshot or its `sha256` does not match. | Resume failed: restoring the saved files took too long. The instance is stopped. Try starting it again. |
+| `restore_failed` | `runsc` rejects the RootFS image, or the restored container fails to start: it waits in `StartError`, `RunContainerError` or `CrashLoopBackOff`, or exits with an error. | Start failed: the saved files could not be restored. The instance is stopped. Try starting it again. |
+| `restore_timeout` | The restore pod is not `Ready` within 10 minutes of the start, for example because the checkpoint CSI driver cannot download the snapshot or its `sha256` does not match. | Start failed: restoring the saved files took too long. The instance is stopped. Try starting it again. |
 
 For both errors:
 
@@ -799,7 +799,7 @@ API change, and the console reads it from there:
   "name": "my-vllm-runtime",
   "pauseResumeEnabled": true,
   "status": "Stopped",
-  "reason": "Resume failed: the saved files could not be restored. The instance is stopped. Try starting it again.",
+  "reason": "Start failed: the saved files could not be restored. The instance is stopped. Try starting it again.",
   ...
 }
 ```
@@ -935,7 +935,7 @@ After the filesystem snapshot is uploaded to S3, the pod is deleted and the GPU 
 
 **When the Pause Fails `(GET .../airuntimes/{id} -> 200 OK)`**
 
-The AIRuntime returns to `Running` on the same pod and GPU, and `reason` says why for 1 hour:
+The AIRuntime returns to `Running` on the same pod and GPU, and `reason` says why until the user stops it again:
 
 ```json
 {
@@ -1022,7 +1022,7 @@ readiness check:
 **When the Snapshot Could Not Be Restored `(GET .../airuntimes/{id} -> 200 OK)`**
 
 If the restore fails after `202`, the AIRuntime returns to `Stopped`, the GPU is released,
-and `reason` says why for 1 hour:
+and `reason` says why until the user starts it again:
 
 ```json
 {
@@ -1030,7 +1030,7 @@ and `reason` says why for 1 hour:
   "name": "my-vllm-runtime",
   "pauseResumeEnabled": true,
   "status": "Stopped",
-  "reason": "Resume failed: the saved files could not be restored and were removed. The instance is stopped. Starting it again starts it fresh.",
+  "reason": "Start failed: the saved files could not be restored. The instance is stopped. Try starting it again.",
   ...
 }
 ```
@@ -1075,18 +1075,25 @@ CREATE TABLE airuntime_snapshots (
 CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airuntime_id);
 ```
 
-**Example: how one snapshot record is filled** (values are illustrative)
+**What each case writes** (only the important columns)
 
-| Request / event | id | airuntime_id | requested_by | resumed_by | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | created_at | updated_at |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `POST /stop` (pause) accepted | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
-| Pause succeeded | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `10:00:15` |
-| Pause failed (upload) | `9f1c...` | `a1b2...` | `5e7d...` | `NULL` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
-| `POST /start` (resume) accepted | `9f1c...` | `a1b2...` | `5e7d...` | `7c2a...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:00:00` |
-| Restore failed, AIRuntime back to `Stopped` (record and S3 object kept) | `9f1c...` | `a1b2...` | `5e7d...` | `7c2a...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:00:00` |
-| Resume succeeded | record deleted | | | | | | | | | | | | |
+| Case | `airuntimes.status` | `airuntimes.reason` (shown to the user) | `airuntime_snapshots.status` | `failure_reason` | `storage_uri` |
+|---|---|---|---|---|---|
+| `POST /stop` accepted | `Stopping` | `NULL` | `pending` | `NULL` | `NULL` |
+| Stop succeeded | `Stopped` | `NULL` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` |
+| Stop failed: `timeout` | `Running` | Stop timed out before the instance's files were saved. Please retry. | `failed` | `timeout` | `NULL` |
+| Stop failed: `checkpoint_failed` | `Running` | Stop failed while capturing the instance's files. Please retry; contact support if this keeps happening. | `failed` | `checkpoint_failed` | `NULL` |
+| Stop failed: `empty_capture` | `Running` | Stop failed because no files were captured from the instance. Please retry; contact support if this keeps happening. | `failed` | `empty_capture` | `NULL` |
+| Stop failed: `interrupted` | `Running` | Stop was interrupted before it finished. Please retry. | `failed` | `interrupted` | `NULL` |
+| Stop failed: `store_failed` | `Running` | Stop failed while saving the captured files. Please retry; contact support if this keeps happening. | `failed` | `store_failed` | `NULL` |
+| `POST /start` accepted | `Deploying` | `NULL` | `ready` | `NULL` | kept |
+| Start succeeded | `Running` | `NULL` | row deleted | | |
+| Start failed: `restore_failed` | `Stopped` | Start failed: the saved files could not be restored. The instance is stopped. Try starting it again. | `ready` | `NULL` | kept |
+| Start failed: `restore_timeout` | `Stopped` | Start failed: restoring the saved files took too long. The instance is stopped. Try starting it again. | `ready` | `NULL` | kept |
+| Started fresh: `snapshot_unsupported` | `Running` | Start could not restore the instance's saved files. The instance started fresh with its persistent volume. | `ready` | `NULL` | kept |
+| Started fresh: `snapshot_not_found` | `Running` | Start found no saved files for the instance. The instance started fresh with its persistent volume. | no row | | |
 
-A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
+A stop ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful start.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
 
 ---
