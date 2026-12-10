@@ -598,6 +598,95 @@ flowchart LR
     AS -->|"20. clear spec.restore"| CR
 ```
 
+#### Resume State Diagram
+
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "18px"}}}%%
+stateDiagram-v2
+    direction LR
+
+    state "Stopped (paused)" as R1
+    R1 : airuntimes DB status = Stopped
+    R1 : airuntime_snapshots DB status = ready
+    R1 : CR spec = stopped true, no restore
+    R1 : CR status.phase = Stopped
+    R1 : Restore pod = none
+    R1 : SnapshotJob = Ready
+
+    state "Start accepted" as R2
+    R2 : airuntimes DB status = Pending
+    R2 : airuntime_snapshots DB status = ready, resumed_by set
+    R2 : CR spec = stopped false, restore set
+    R2 : CR status.phase = Pending
+    R2 : Restore pod = none
+    R2 : SnapshotJob = Ready
+
+    state "Restore pod created" as R3
+    R3 : airuntimes DB status = Pending
+    R3 : airuntime_snapshots DB status = ready
+    R3 : CR spec = stopped false, restore set
+    R3 : CR status.phase = Deploying
+    R3 : Restore pod = created, waiting for the snapshot
+    R3 : SnapshotJob = Ready
+
+    state "Restoring" as R4
+    R4 : airuntimes DB status = Deploying
+    R4 : airuntime_snapshots DB status = ready
+    R4 : CR spec = stopped false, restore set
+    R4 : CR status.phase = Deploying
+    R4 : Restore pod = snapshot downloaded, RootFS restored
+    R4 : SnapshotJob = Ready
+
+    state "CR Running" as R5
+    R5 : airuntimes DB status = Deploying
+    R5 : airuntime_snapshots DB status = ready
+    R5 : CR spec = stopped false, restore set
+    R5 : CR status.phase = Running, restore completed
+    R5 : Restore pod = Ready
+    R5 : SnapshotJob = deleted, S3 object deleted
+
+    state "Running" as R6
+    R6 : airuntimes DB status = Running
+    R6 : airuntime_snapshots DB status = row deleted
+    R6 : CR spec = stopped false, no restore
+    R6 : CR status.phase = Running
+    R6 : Restore pod = Ready
+    R6 : SnapshotJob = none
+
+    state "CR Failed" as RF1
+    RF1 : airuntimes DB status = Deploying
+    RF1 : airuntime_snapshots DB status = ready
+    RF1 : CR spec = stopped false, restore set
+    RF1 : CR status.phase = Failed
+    RF1 : Restore pod = container failed to start
+    RF1 : SnapshotJob = Ready
+
+    state "Failed" as RF2
+    RF2 : airuntimes DB status = Failed, reason = error message
+    RF2 : airuntime_snapshots DB status = ready, kept
+    RF2 : CR spec = stopped false, restore set
+    RF2 : CR status.phase = Failed
+    RF2 : Restore pod = failed
+    RF2 : SnapshotJob = Ready, kept
+
+    [*] --> R1
+    R1 --> R2 : 1. POST /start (airuntime-service)
+    R2 --> R3 : 2. restore pod created (airuntime-operator)
+    R3 --> R4 : 3. snapshot downloaded and verified, RootFS restored (CSI driver, gVisor)
+    R4 --> R5 : 4. pod Ready, SnapshotJob deleted (airuntime-operator, sr-operator)
+    R5 --> R6 : 5. CR synced to DB, snapshot row deleted (airuntime-service)
+    R6 --> [*] : final state = Running (resume succeeded)
+
+    R4 --> RF1 : F1. container failed to start (airuntime-operator)
+    RF1 --> RF2 : F2. CR synced to DB, GPU hold released (airuntime-service)
+    RF2 --> [*] : final state = Failed (resume failed)
+
+    classDef ok fill:#e8f5e9,stroke:#2e7d32
+    classDef fail fill:#fdecea,stroke:#c62828
+    class R2,R3,R4,R5,R6 ok
+    class RF1,RF2 fail
+```
+
 #### Resume Failures
 
 A resume can fail before or after `POST /start` is accepted. Data on the persistent volume
