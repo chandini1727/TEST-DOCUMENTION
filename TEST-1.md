@@ -312,101 +312,93 @@ Every state shows the same five lines:
 | `CR status.phase` | The AIRuntime's phase on the CR | `airuntime-operator` |
 | `SnapshotJob` | The capture job's phase | `airuntime-operator` creates it, `sr-operator` runs it |
 
-The diagram reads in three rows. The first two rows are a pause that succeeds, states 1
-to 6. The third row is a pause that fails, F1 and F2. Each arrow names the event and, in
-parentheses, the component that causes it.
+Each arrow is one step, numbered in order, with the component that does it in
+parentheses. Steps 1 to 5 are a pause that succeeds (green). Steps F1 to F3 are a pause
+that fails and leaves the AIRuntime running (red).
 
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "18px"}}}%%
 stateDiagram-v2
-    direction TB
+    direction LR
 
-    state "Stop accepted and pause started" as Row1 {
-        direction LR
-        state "1. Running" as S1
-        S1 : airuntimes DB status = Running
-        S1 : airuntime_snapshots DB status = none
-        S1 : CR spec.stopped = false
-        S1 : CR status.phase = Running
-        S1 : SnapshotJob = none
+    state "Running" as S1
+    S1 : airuntimes DB status = Running
+    S1 : airuntime_snapshots DB status = none
+    S1 : CR spec.stopped = false
+    S1 : CR status.phase = Running
+    S1 : SnapshotJob = none
 
-        state "2. Stop accepted" as S2
-        S2 : airuntimes DB status = Stopping
-        S2 : airuntime_snapshots DB status = pending
-        S2 : CR spec.stopped = true
-        S2 : CR status.phase = Running
-        S2 : SnapshotJob = none
+    state "Stop accepted" as S2
+    S2 : airuntimes DB status = Stopping
+    S2 : airuntime_snapshots DB status = pending
+    S2 : CR spec.stopped = true
+    S2 : CR status.phase = Running
+    S2 : SnapshotJob = none
 
-        state "3. Pause started" as S3
-        S3 : airuntimes DB status = Stopping
-        S3 : airuntime_snapshots DB status = pending
-        S3 : CR spec.stopped = true
-        S3 : CR status.phase = Stopping
-        S3 : SnapshotJob = Pending
+    state "Pause started" as S3
+    S3 : airuntimes DB status = Stopping
+    S3 : airuntime_snapshots DB status = pending
+    S3 : CR spec.stopped = true
+    S3 : CR status.phase = Stopping
+    S3 : SnapshotJob = Pending
 
-        [*] --> S1
-        S1 --> S2 : POST /stop (airuntime-service)
-        S2 --> S3 : job created (airuntime-operator)
-    }
+    state "Capturing and uploading" as S4
+    S4 : airuntimes DB status = Stopping
+    S4 : airuntime_snapshots DB status = pending
+    S4 : CR spec.stopped = true
+    S4 : CR status.phase = Stopping
+    S4 : SnapshotJob = Running
 
-    state "Snapshot taken and runtime stopped" as Row2 {
-        direction LR
-        state "4. Capturing and uploading" as S4
-        S4 : airuntimes DB status = Stopping
-        S4 : airuntime_snapshots DB status = pending
-        S4 : CR spec.stopped = true
-        S4 : CR status.phase = Stopping
-        S4 : SnapshotJob = Running
+    state "CR Stopped" as S5
+    S5 : airuntimes DB status = Stopping
+    S5 : airuntime_snapshots DB status = pending
+    S5 : CR spec.stopped = true
+    S5 : CR status.phase = Stopped, snapshot stored
+    S5 : SnapshotJob = Ready
 
-        state "5. CR Stopped" as S5
-        S5 : airuntimes DB status = Stopping
-        S5 : airuntime_snapshots DB status = pending
-        S5 : CR spec.stopped = true
-        S5 : CR status.phase = Stopped, snapshot stored
-        S5 : SnapshotJob = Ready
+    state "Stopped" as S6
+    S6 : airuntimes DB status = Stopped
+    S6 : airuntime_snapshots DB status = ready, storage_uri set
+    S6 : CR spec.stopped = true
+    S6 : CR status.phase = Stopped
+    S6 : SnapshotJob = Ready, kept for resume
 
-        state "6. Stopped" as S6
-        S6 : airuntimes DB status = Stopped
-        S6 : airuntime_snapshots DB status = ready, storage_uri set
-        S6 : CR spec.stopped = true
-        S6 : CR status.phase = Stopped
-        S6 : SnapshotJob = Ready, kept for resume
+    state "Pause failed" as F1
+    F1 : airuntimes DB status = Stopping
+    F1 : airuntime_snapshots DB status = pending
+    F1 : CR spec.stopped = true
+    F1 : CR status.phase = Running, pause failed
+    F1 : SnapshotJob = deleted
 
-        [*] --> S4
-        S4 --> S5 : job Ready, pod and GPU deleted (sr-operator, airuntime-operator)
-        S5 --> S6 : CR synced to DB (airuntime-service)
-        S6 --> [*] : POST /start, see Resume Flow
-    }
+    state "Running with error" as F2
+    F2 : airuntimes DB status = Running, reason = error message
+    F2 : airuntime_snapshots DB status = failed, failure_reason = reason
+    F2 : CR spec.stopped = false
+    F2 : CR status.phase = Running
+    F2 : SnapshotJob = none
 
-    state "Pause failed, runtime left running" as Row3 {
-        direction LR
-        state "F1. CR back to Running" as F1
-        F1 : airuntimes DB status = Stopping
-        F1 : airuntime_snapshots DB status = pending
-        F1 : CR spec.stopped = true
-        F1 : CR status.phase = Running, pause failed
-        F1 : SnapshotJob = deleted
+    [*] --> S1
+    S1 --> S2 : 1. POST /stop (airuntime-service)
+    S2 --> S3 : 2. job created (airuntime-operator)
+    S3 --> S4 : 3. capture started (sr-operator)
+    S4 --> S5 : 4. job Ready, pod and GPU deleted (airuntime-operator)
+    S5 --> S6 : 5. CR synced to DB (airuntime-service)
+    S6 --> [*] : POST /start, see Resume Flow
 
-        state "F2. Running with error" as F2
-        F2 : airuntimes DB status = Running, reason = error message
-        F2 : airuntime_snapshots DB status = failed, failure_reason = reason
-        F2 : CR spec.stopped = false
-        F2 : CR status.phase = Running
-        F2 : SnapshotJob = none
+    S4 --> F1 : F1. job Failed or timeout (sr-operator, airuntime-operator)
+    F1 --> F2 : F2. CR synced to DB, stop withdrawn (airuntime-service)
+    F2 --> S2 : F3. POST /stop again (airuntime-service)
 
-        [*] --> F1
-        F1 --> F2 : CR synced to DB, stop withdrawn (airuntime-service)
-    }
-
-    Row1 --> Row2 : capture started (sr-operator)
-    Row2 --> Row3 : job Failed or timeout during capture (sr-operator, airuntime-operator)
-    Row3 --> Row1 : POST /stop again (airuntime-service)
+    classDef ok fill:#e8f5e9,stroke:#2e7d32
+    classDef fail fill:#fdecea,stroke:#c62828
+    class S2,S3,S4,S5,S6 ok
+    class F1,F2 fail
 ```
 
-In state 6, `airuntime-service` also stops compute billing and releases the GPU hold. In
-F2 it also emails the organization owners once and writes a `GPU Pause Failed` audit
-entry. `failure_reason` is one of `checkpoint_failed`, `empty_capture`, `interrupted`,
-`store_failed` or `timeout`.
+In step 5, `airuntime-service` also stops compute billing and releases the GPU hold. In
+step F2 it also emails the organization owners once and writes a `GPU Pause Failed`
+audit entry. `failure_reason` is one of `checkpoint_failed`, `empty_capture`,
+`interrupted`, `store_failed` or `timeout`.
 
 What the next request does in each state:
 
