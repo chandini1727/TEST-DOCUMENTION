@@ -333,11 +333,18 @@ stateDiagram-v2
     S6 : CR status.phase = Stopped
     S6 : SnapshotJob = Ready, kept for resume
 
-    state "Pause failed" as F1
+    state "Job failed" as FJ
+    FJ : airuntimes DB status = Stopping
+    FJ : airuntime_snapshots DB status = pending
+    FJ : CR spec.stopped = true
+    FJ : CR status.phase = Stopping
+    FJ : SnapshotJob = Failed, failureReason set
+
+    state "CR back to Running" as F1
     F1 : airuntimes DB status = Stopping
     F1 : airuntime_snapshots DB status = pending
     F1 : CR spec.stopped = true
-    F1 : CR status.phase = Running, pause failed
+    F1 : CR status.phase = Running, failureReason set
     F1 : SnapshotJob = deleted
 
     state "Running with error" as F2
@@ -355,14 +362,16 @@ stateDiagram-v2
     S5 --> S6 : 5. CR synced to DB (airuntime-service)
     S6 --> [*] : final state = Stopped (pause succeeded)
 
-    S4 --> F1 : F1. job Failed or timeout (sr-operator, airuntime-operator)
-    F1 --> F2 : F2. CR synced to DB, stop withdrawn (airuntime-service)
+    S4 --> FJ : F1. capture or upload failed, job marked Failed (sr-operator)
+    FJ --> F1 : F2. sees job Failed, deletes job, updates CR (airuntime-operator)
+    S4 --> F1 : no Ready in 10 minutes, timeout (airuntime-operator)
+    F1 --> F2 : F3. CR synced to DB, stop withdrawn (airuntime-service)
     F2 --> [*] : final state = Running (pause failed)
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
     classDef fail fill:#fdecea,stroke:#c62828
     class S2,S3,S4,S5,S6 ok
-    class F1,F2 fail
+    class FJ,F1,F2 fail
 ```
 
 | Error | When it occurs | Message shown to the user |
