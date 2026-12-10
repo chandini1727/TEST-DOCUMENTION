@@ -290,15 +290,27 @@ A pause can still fail after `POST /stop` is accepted. The workload keeps runnin
 the capture, so when a pause fails, the AIRuntime goes back to `Running` on the same pod
 and GPU.
 
-Every state shows the same five lines, in this order:
+Three components move a pause along, and they only talk through the AIRuntime CR, the
+`SnapshotJob` and the database:
 
-| Line | What it is | Who writes it |
+- **`airuntime-service`** handles `POST /stop`: it writes the database and sets
+  `spec.stopped` on the CR. Its reconciler then reads the CR every pass and copies what
+  the operator wrote into the database. The API returns the `airuntimes` row, so the
+  database is what the user sees.
+- **`airuntime-operator`** watches the CR. It writes `status.phase` and `status.snapshot`,
+  creates the `SnapshotJob`, and deletes the pod and GPU claim.
+- **`sr-operator`** on the GPU node runs the `SnapshotJob`: capture, upload, then `Ready`
+  or `Failed`.
+
+Every state shows the same five lines:
+
+| Line | What it is | Written by |
 |---|---|---|
-| `user sees` | The `status` (and `reason`) the API returns to the user | `airuntime-service`, from the `airuntimes` row |
-| `airuntimes DB status` | `status` of the AIRuntime's row in the `airuntimes` database table | `airuntime-service` |
-| `airuntime_snapshots DB status` | `status` of this pause's row in the `airuntime_snapshots` database table | `airuntime-service` |
-| `CR` | The AIRuntime custom resource in the cluster | `airuntime-operator` (phase), `airuntime-service` (stop request) |
-| `SnapshotJob` | The capture job on the GPU node | `airuntime-operator` creates it, `sr-operator` runs it |
+| `airuntimes DB status` | `status` of the AIRuntime's row in the `airuntimes` table | `airuntime-service` |
+| `airuntime_snapshots DB status` | `status` of this pause's row in the `airuntime_snapshots` table | `airuntime-service` |
+| `CR spec.stopped` | The stop request on the AIRuntime CR | `airuntime-service` |
+| `CR status.phase` | The AIRuntime's phase on the CR | `airuntime-operator` |
+| `SnapshotJob` | The capture job's phase | `airuntime-operator` creates it, `sr-operator` runs it |
 
 States 1 to 6 are a pause that succeeds. F1 and F2 are a pause that fails. Each arrow
 names the event and, in parentheses, the component that causes it.
@@ -309,71 +321,71 @@ stateDiagram-v2
     direction LR
 
     state "1. Running" as S1
-    S1 : user sees = Running
     S1 : airuntimes DB status = Running
     S1 : airuntime_snapshots DB status = none
-    S1 : CR = Running
+    S1 : CR spec.stopped = false
+    S1 : CR status.phase = Running
     S1 : SnapshotJob = none
 
     state "2. Stop accepted" as S2
-    S2 : user sees = Stopping
     S2 : airuntimes DB status = Stopping
     S2 : airuntime_snapshots DB status = pending
-    S2 : CR = stop requested
+    S2 : CR spec.stopped = true
+    S2 : CR status.phase = Running
     S2 : SnapshotJob = none
 
-    state "3. SnapshotJob created" as S3
-    S3 : user sees = Stopping
+    state "3. Pause started" as S3
     S3 : airuntimes DB status = Stopping
     S3 : airuntime_snapshots DB status = pending
-    S3 : CR = Stopping
+    S3 : CR spec.stopped = true
+    S3 : CR status.phase = Stopping
     S3 : SnapshotJob = Pending
 
     state "4. Capturing and uploading" as S4
-    S4 : user sees = Stopping
     S4 : airuntimes DB status = Stopping
     S4 : airuntime_snapshots DB status = pending
-    S4 : CR = Stopping
+    S4 : CR spec.stopped = true
+    S4 : CR status.phase = Stopping
     S4 : SnapshotJob = Running
 
-    state "5. Snapshot stored" as S5
-    S5 : user sees = Stopping
+    state "5. CR Stopped" as S5
     S5 : airuntimes DB status = Stopping
-    S5 : airuntime_snapshots DB status = ready
-    S5 : CR = Stopping
+    S5 : airuntime_snapshots DB status = pending
+    S5 : CR spec.stopped = true
+    S5 : CR status.phase = Stopped, snapshot stored
     S5 : SnapshotJob = Ready
 
     state "6. Stopped" as S6
-    S6 : user sees = Stopped
     S6 : airuntimes DB status = Stopped
     S6 : airuntime_snapshots DB status = ready
-    S6 : CR = Stopped
+    S6 : CR spec.stopped = true
+    S6 : CR status.phase = Stopped
     S6 : SnapshotJob = Ready, kept for resume
 
-    state "F1. Pause failed" as F1
-    F1 : user sees = Stopping
+    state "F1. CR back to Running" as F1
     F1 : airuntimes DB status = Stopping
     F1 : airuntime_snapshots DB status = pending
-    F1 : CR = Running, PauseFailed
+    F1 : CR spec.stopped = true
+    F1 : CR status.phase = Running, pause failed
     F1 : SnapshotJob = deleted
 
     state "F2. Running with error" as F2
-    F2 : user sees = Running, with the error
     F2 : airuntimes DB status = Running, reason = error
     F2 : airuntime_snapshots DB status = failed
-    F2 : CR = Running, stop withdrawn
+    F2 : CR spec.stopped = false
+    F2 : CR status.phase = Running
     F2 : SnapshotJob = none
 
     [*] --> S1
     S1 --> S2 : POST /stop (airuntime-service)
-    S2 --> S3 : job created (airuntime-operator)
+    S2 --> S3 : sees spec.stopped, creates the job (airuntime-operator)
     S3 --> S4 : capture started (sr-operator)
-    S4 --> S5 : upload done (sr-operator)
-    S5 --> S6 : pod and GPU deleted (airuntime-operator)
+    S4 --> S5 : job Ready, pod and GPU deleted (sr-operator, airuntime-operator)
+    S5 --> S6 : CR synced to DB (airuntime-service)
     S6 --> [*] : POST /start, see Resume Flow
 
-    S4 --> F1 : job failed or timeout (sr-operator)
-    F1 --> F2 : failure synced (airuntime-service)
+    S4 --> F1 : job Failed or timeout (sr-operator, airuntime-operator)
+    F1 --> F2 : CR synced to DB, stop withdrawn (airuntime-service)
     F2 --> S2 : POST /stop again (airuntime-service)
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
@@ -382,9 +394,18 @@ stateDiagram-v2
     class F1,F2 fail
 ```
 
-In state 6, `airuntime-service` also stops compute billing and releases the GPU hold.
-In F2 it also emails the organization owners once and writes a `GPU Pause Failed`
-audit entry. Through all of states 2 to 5 and F1, the workload keeps running on its GPU.
+What each update writes:
+
+| Arrow | Component | What it writes |
+|---|---|---|
+| 1 to 2 | `airuntime-service` (API) | `airuntimes.status = Stopping`, `reason = NULL`. Inserts the `airuntime_snapshots` row as `pending`. Patches the CR: `spec.stopped = true`, `spec.pauseSnapshotId` = the row's id. Returns `202`. |
+| 2 to 3 | `airuntime-operator` | CR `status.phase = Stopping`, `status.snapshot` = id, job name, start time, image digest. Creates the `SnapshotJob`. |
+| 3 to 4 | `sr-operator` | `SnapshotJob` phase `Running`. Runs `runsc fscheckpoint` of `/` and uploads it to S3; the workload keeps running. |
+| 4 to 5 | `sr-operator`, then `airuntime-operator` | `sr-operator` sets the job `Ready` with the storage URI, size and SHA256. `airuntime-operator` copies them into CR `status.snapshot`, deletes the pod and GPU claim, and sets CR `status.phase = Stopped`. |
+| 5 to 6 | `airuntime-service` (reconciler) | Reads the CR. `airuntime_snapshots.status = ready` with `storage_uri`, `size_bytes`, `sha256`, `image_digest`. `airuntimes.status = Stopped`, `stopped_at` set. Stops compute billing and releases the GPU hold. |
+| 4 to F1 | `sr-operator`, then `airuntime-operator` | `sr-operator` sets the job `Failed` with the reason and removes the partial capture, or the 10-minute deadline passes. `airuntime-operator` deletes the job, sets CR `status.snapshot.failureReason` and the `PauseFailed` condition, and sets CR `status.phase = Running`. The pod and GPU are never released. |
+| F1 to F2 | `airuntime-service` (reconciler) | Reads the CR. Patches CR `spec.stopped = false`, withdrawing the stop. `airuntime_snapshots.status = failed` with `failure_reason`. Emails the organization owners once and writes a `GPU Pause Failed` audit entry. `airuntimes.status = Running`, `reason` = the error message. |
+| F2 to 2 | `airuntime-service` (API) | The next `POST /stop` clears `reason`, inserts a new `pending` row (the `failed` row is kept) and starts a new pause. |
 
 What the next request does in each state:
 
